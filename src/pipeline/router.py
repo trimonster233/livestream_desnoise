@@ -1,0 +1,47 @@
+"""Deterministic, ordered routing from measured segment features."""
+import math
+
+NO_LIP = 'R_DROP_NO_LIP'
+SINGING = 'R_DROP_SINGING_OR_BGM'
+R0 = 'R0_CLEAN_PASSTHROUGH'
+R1 = 'R1_STANDARD_SE'
+R2 = 'R2_HEAVY_BGM_FLOW'
+R3 = 'R3_AV_OVERLAP'
+KEEP = (R0, R1, R2, R3)
+ROUTES = (*KEEP, NO_LIP, SINGING)
+
+
+def route_segment(row):
+    for key in ('valid_seed_ratio', 'ced_speech', 'ced_music', 'ced_singing', 'face_present_ratio',
+                'visual_overlap_ratio', 'diarizen_overlap_ratio'):
+        if not math.isfinite(row[key]) or not 0 <= row[key] <= 1:
+            raise ValueError(f"{row.get('segment_id')}: {key}={row[key]}")
+    rooms, bgm = row['room_face_count'], row['sv_has_bgm']
+    if type(rooms) is not int or rooms < 1 or type(bgm) is not bool:
+        raise ValueError(f"{row.get('segment_id')}: room_face_count={rooms}, sv_has_bgm={bgm}")
+    speech, music, singing = row['ced_speech'], row['ced_music'], row['ced_singing']
+    diar, visual = row['diarizen_overlap_ratio'], row['visual_overlap_ratio']
+    flags = []
+    if row['valid_seed_ratio'] < 0.02:
+        route = NO_LIP
+        flags.append('no_target_lip_activity')
+    elif speech < 0.30 and (music >= 0.20 or singing >= 0.015):
+        route = SINGING
+        flags.append('singing_or_bgm_only')
+    elif (rooms >= 2 and (visual >= 0.05 or diar >= 0.08)) or (rooms == 1 and music < 0.10 and diar >= 0.15):
+        route = R3
+        flags.append('multi_speaker_separated')
+    elif not bgm and music < 0.08 and singing < 0.02:
+        route = R0
+    elif music >= 0.35 or singing >= 0.08 or (bgm and music >= 0.25 and diar >= 0.10):
+        route = R2
+    else:
+        route = R1
+    borderline = 0.30 <= speech < 0.42 and music >= 0.25
+    low = row['face_present_ratio'] < 0.50
+    if borderline:
+        flags.append('borderline_singing')
+    if low:
+        flags.append('low_face_coverage')
+    return dict(row, route=route, flags=flags, borderline_singing=borderline, low_face_coverage=low,
+                keep_for_training=route in KEEP and not low)

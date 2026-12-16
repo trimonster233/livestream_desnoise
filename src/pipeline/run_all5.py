@@ -1,0 +1,568 @@
+"""Run the fixed four-card pipeline from the project root with python -m src.pipeline.run_all5."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shlex
+import socket
+import subprocess
+import sys
+from time import monotonic, sleep
+
+PROCESS_START = monotonic()
+
+import numpy as np
+import soundfile as sf
+
+from scripts.cigai77 import bench_phase1 as phase1
+from src.denoise.contract import get_git_commit
+from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
+from . import stage0_scan as scan, stage2_denoise_pool as pool
+from .router import R0, R1, R2, R3, KEEP, ROUTES, route_segment
+from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, wav_path, video_path
+
+GPUS = (0, 1, 2, 3)
+MASK = ','.join(map(str, GPUS))
+ENVS = dict(phase1.ENVS, **{R1: phase1.ENVS['tfgridnet'], R2: phase1.ENVS['flow'],
+                            R3: phase1.ENVS['flow']})
+SEED = phase1.SEED
+METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
+
+
+def write_rows(path, rows):
+    with path.open('x', encoding='utf-8') as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+
+
+def validate_gpu(gpu):
+    if type(gpu) is not int or gpu not in GPUS or os.environ.get('CUDA_VISIBLE_DEVICES') != str(gpu):
+        raise RuntimeError(f'Unsafe GPU assignment {gpu!r}, mask={os.environ.get("CUDA_VISIBLE_DEVICES")!r}')
+
+
+def load_worker(kind, gpu, rows, work):
+    """Warm one example per resident model. No throughput sweep or repeated model construction."""
+    if kind == 'visual':
+        model = scan.load_visual()
+        task = dict(rows[0], start=0, end=FPS * 2)
+        crops, _, _ = scan.decode_crops(task, model[0])
+        raw = read_span(wav_path(task['video_id']), 0, task['end'] * FRAME, 2)
+        phase1.visual_scores(model[1], raw.mean(axis=1), crops)
+    elif kind == 'diarizen':
+        scan.diar_scan(gpu, rows[:scan.DIAR_BATCH])  # osd._diarizen is process-cached
+        model = gpu
+    elif kind == 'sense':
+        model = scan.load_sense()
+        scan.sense_scan(model, rows[:1])
+    elif kind == 'ced':
+        import torch
+        model = scan.load_listeners()
+        wave = scan.clip16(rows[0])
+        scan.ced_scan(model, [wave])
+        model['aesthetic'].forward([{'path': torch.from_numpy(wave)[None], 'sample_rate': 16000}])
+    else:
+        assert kind in pool.SPEED, kind
+        infer = phase1.load_enhancer('flow' if kind == R2 else 'tfgridnet')
+        cascade = pool.load_cascade() if kind == R3 else None
+        model = infer, cascade
+        start, _ = pool.context_bounds(rows[0])
+        raw = read_span(wav_path(rows[0]['video_id']), start, start + pool.WINDOW, 2)
+        warm = infer(raw.mean(axis=1)[None], [0], steps=pool.FLOW_STEPS)
+        if kind == R3:
+            example = dict(rows[0], end_sample=start + pool.WINDOW - pool.CONTEXT)
+            pool.separate(cascade, warm[0], example, work)
+    return model
+
+
+def execute(kind, model, rows, out):
+    if kind == 'visual':
+        return scan.scan_visual(model, rows, out / 'work')
+    if kind == 'ced':
+        features = scan.ced_scan(model, [scan.clip16(r) for r in rows])
+        return {r['segment_id']: f for r, f in zip(rows, features, strict=True)}
+    if kind == 'sense':
+        return scan.sense_scan(model, rows)
+    if kind in ('diarizen', 'history'):
+        return scan.diar_scan(model, rows)
+    if kind == 'audit':
+        return scan.audit_listeners(model, rows, out)
+    return pool.denoise(kind, model, rows, out)
+
+
+def worker(path):
+    job = phase1.read(path)
+    kind, gpu, rows = job['kind'], job['gpu'], job['rows']
+    validate_gpu(gpu)
+    import torch
+
+    assert torch.cuda.device_count() == 1 and 'ZW-M890P' in torch.cuda.get_device_name(0), gpu
+    torch.backends.cudnn.enabled = kind in ('visual', 'diarizen')
+    torch.set_num_threads(2)
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    out = path.parent.parent
+    with torch.inference_mode():
+        model = load_worker(kind, gpu, rows, path.parent)
+        torch.cuda.synchronize()
+        ready = monotonic()
+        path.with_suffix('.ready').touch()
+        for line in sys.stdin:
+            command = line.strip()
+            if command == 'history' and kind == 'diarizen':
+                rows = phase1.read(path.parent / 'history_rows.json')
+            elif command == 'audit' and kind == 'ced':
+                rows = [r for r in read_rows(out / 'stage0_routed.jsonl') if r['route'] in KEEP]
+            elif command != kind:
+                raise ValueError((path, command))
+            torch.cuda.reset_peak_memory_stats()
+            start = monotonic()
+            result = execute(command, model, rows, out)
+            torch.cuda.synchronize()
+            end = monotonic()
+            record = dict(kind=command, gpu=gpu, ready=ready, start=start, end=end, count=len(rows),
+                          device=torch.cuda.get_device_name(0), torch=torch.__version__,
+                          peak_gib=torch.cuda.max_memory_allocated() / 2**30, result=result)
+            phase1.save(path.with_suffix(f'.{command}.json'), record)
+
+
+class Resident:
+    """One pinned process with an explicit ready barrier and a pipe for subsequent phases."""
+    def __init__(self, stack, out, index, kind, gpu, rows):
+        if type(gpu) is not int or gpu not in GPUS or os.environ['CUDA_VISIBLE_DEVICES'] != MASK:
+            raise ValueError(f'Invalid plan for GPU {gpu!r}')
+        self.kind = kind
+        self.path = out / 'work' / f'{kind}-{index}.json'
+        self.log = self.path.with_suffix('.log')
+        phase1.save(self.path, dict(kind=kind, gpu=gpu, rows=rows))
+        cache = str(self.path.with_suffix('.cache'))
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONHASHSEED=str(SEED), OMP_NUM_THREADS='2', MKL_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1',
+                   HF_HUB_OFFLINE='1', MODELSCOPE_OFFLINE='1', XDG_CACHE_HOME=cache, NUMBA_CACHE_DIR=cache,
+                   MPLCONFIGDIR=cache, TMPDIR=str(self.path.parent), ALL5_JOB=str(self.path))
+        self.launch = monotonic()
+        with self.log.open('x') as log:
+            self.process = subprocess.Popen([str(ENVS[kind] / 'bin/python'), '-Bu', '-m', 'src.pipeline.run_all5'],
+                                            cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=log,
+                                            stderr=subprocess.STDOUT, text=True)
+        stack.callback(self.close)
+
+    def wait_for(self, suffix):
+        path = self.path.with_suffix(suffix)
+        start = monotonic()
+        while not path.exists():
+            if self.process.poll() is not None:
+                raise RuntimeError(f'{self.log}: exit {self.process.returncode}\n{self.log.read_text()[-2500:]}')
+            if monotonic() - start > phase1.TIMEOUT:
+                raise TimeoutError(self.log)
+            sleep(0.02)
+        return path
+
+    def send(self, command):
+        self.process.stdin.write(command + '\n')
+        self.process.stdin.flush()
+
+    def receive(self, command):
+        record = phase1.read(self.wait_for(f'.{command}.json'))
+        record.update(launch=self.launch, log=str(self.log))
+        return record
+
+    def close(self):
+        if not self.process.stdin.closed:
+            self.process.stdin.close()
+            code = self.process.wait()
+            if code:
+                raise RuntimeError(f'{self.log}: exit {code}\n{self.log.read_text()[-2500:]}')
+
+
+def run_phase(stack, out, jobs, passthrough=None):
+    started = monotonic()
+    workers = [Resident(stack, out, i, *job) for i, job in enumerate(jobs)]
+    for proc in workers:
+        proc.wait_for('.ready')
+    print(f'{len(workers)} workers ready after {monotonic() - started:.3f} s', flush=True)
+    for proc in workers:
+        proc.send(proc.kind)
+    records, resident = [], {}
+    if passthrough:
+        begin = monotonic()
+        result = pool.denoise(R0, None, passthrough, out)
+        records.append(dict(kind=R0, gpu=None, start=begin, end=monotonic(), count=len(result), result=result))
+    for proc in workers:
+        records.append(proc.receive(proc.kind))
+        if proc.kind in ('ced', 'diarizen'):
+            resident[proc.kind] = proc
+        else:
+            proc.process.stdin.close()
+    for proc in workers:
+        if proc.kind not in resident and proc.process.wait():
+            raise RuntimeError(f'{proc.log}: exit {proc.process.returncode}')
+    return records, resident, monotonic() - started
+
+
+def combine(rows, out, features):
+    caches = {vid: scan.load_cache(out, vid) for vid in VIDEOS}
+    result = []
+    ids = {r['segment_id'] for r in rows}
+    for mapping in features:
+        assert set(mapping) == ids and len(ids) == len(rows), (len(mapping), len(ids))
+    for row in rows:
+        record = dict(row, **scan.visual_features(row, caches[row['video_id']]))
+        for mapping in features:
+            record.update(mapping[row['segment_id']])
+        result.append(route_segment(record))
+    return result
+
+
+def stitch(out, rows):
+    folder = out / 'stitched'
+    folder.mkdir()
+    results = {}
+    for vid in VIDEOS:
+        subset = [r for r in rows if r['video_id'] == vid]
+        total = sf.info(wav_path(vid)).frames
+        track = np.zeros((total, 2), dtype=np.int16)
+        pos = 0
+        for row in subset:
+            start, end = row['start_sample'], row['end_sample']
+            assert start == pos < end <= total and row['total_samples'] == total, row
+            pos = end
+            if row['route'] in KEEP:
+                path = pool.clean_path(out, row)
+                audio, rate = sf.read(path, dtype='int16', always_2d=True)
+                assert rate == SR and audio.shape == (end - start, 2 if row['route'] == R0 else 1), (path, audio.shape)
+                track[start:end] = audio
+        assert pos == total, (vid, pos, total)
+        path = folder / f'{vid}_clean.wav'
+        sf.write(path, track, SR, subtype='PCM_16')
+        actual, rate = sf.read(path, dtype='int16', always_2d=True)
+        assert rate == SR and np.array_equal(track, actual) and np.isfinite(actual).all(), path
+        for row in subset:
+            if row['route'] not in KEEP:
+                assert not actual[row['start_sample']:row['end_sample']].any(), row['segment_id']
+        results[vid] = dict(samples=total, duration_sec=total / SR, duration_diff_ms=0.,
+                            sha256=phase1.digest(path), drop_nonzero_samples=0)
+    return results
+
+
+def history_rows():
+    rows = []
+    for vid in VIDEOS:
+        path = ROOT / 'outputs/manifest' / vid / 'segments.jsonl'
+        pos = 0
+        for row in read_rows(path):
+            start, end = (round(row[key] * SR) for key in ('start_sec', 'end_sec'))
+            assert row['audio_id'] == vid and row['bucket'] in BUCKETS and start == pos < end, (path, row)
+            pos = end
+            rows.append(dict(video_id=vid, segment_id=row['segment_id'], start_sample=start, end_sample=end,
+                             start_sec=row['start_sec'], end_sec=row['end_sec'], bucket=row['bucket'],
+                             ced_music=row['raw_ced_music'], ced_speech=row['raw_ced_speech'],
+                             ced_singing=row['raw_ced_singing'], sv_has_bgm='BGM' in row['raw_sensevoice_events']))
+        assert pos == sf.info(wav_path(vid)).frames, (path, pos)
+    assert len(rows) == len({r['segment_id'] for r in rows}) == 165
+    return rows
+
+
+def history_metrics(rows):
+    groups = {bucket: [bucket] for bucket in BUCKETS}
+    groups.update(speech=[BUCKETS[i] for i in (0, 1, 3)], bgm=[BUCKETS[i] for i in (2, 4)])
+    report = {}
+    for key, buckets in groups.items():
+        subset = [r for r in rows if r['bucket'] in buckets]
+        dropped = [r['segment_id'] for r in subset if r['route'] not in KEEP]
+        report[key] = dict(total=len(subset), dropped=len(dropped), ids=dropped,
+                           rate=len(dropped) / len(subset) if subset else None)
+    correct = report['speech']['total'] - report['speech']['dropped'] + report['bgm']['dropped']
+    return dict(groups=report, total=len(rows), correct=correct, accuracy=correct / len(rows))
+
+
+def choose_spots(rows):
+    groups = {route: [row for row in rows if row['route'] == route] for route in ROUTES}
+    limits = {route: min(3, len(group)) for route, group in groups.items()}
+    for route in (R3, R2, R1, R0, *ROUTES[4:]):
+        if sum(limits.values()) < 20 and len(groups[route]) > limits[route]:
+            limits[route] += 1
+    chosen = []
+    for route, group in groups.items():
+        # Cover the middle and both sides of the route's score distribution.
+        feature = {R3: 'visual_overlap_ratio', R0: 'valid_seed_ratio', ROUTES[4]: 'face_present_ratio'}.get(
+            route, 'ced_music')
+        group.sort(key=lambda r: (r[feature], r['segment_id']))
+        for i in range(limits[route]):
+            chosen.append(group[math.floor((i + 0.5) * len(group) / limits[route])])
+    assert len(chosen) == len({r['segment_id'] for r in chosen})
+    return chosen
+
+
+def spotcheck(out, row):
+    vid, cid = row['video_id'], row['segment_id']
+    dest = out / 'spotcheck_pack' / cid
+    dest.mkdir()
+    start, end = row['start_sample'], row['end_sample']
+    raw = read_span(wav_path(vid), start, end, 2)
+    clean = read_span(out / 'stitched' / f'{vid}_clean.wav', start, end, 2)
+    assert bool(clean.any()) == (row['route'] in KEEP), cid
+    for key, wave in [('raw', raw), ('routed_clean', clean)]:
+        path = dest / f'{key}.flac'
+        sf.write(path, wave, SR, subtype='PCM_16')
+        saved, rate = sf.read(path, dtype='float32')
+        assert rate == SR and np.array_equal(wave, saved), (path, wave.shape, saved.shape)
+    frames = math.ceil((end - start) / FRAME)
+    video = dest / 'video.mp4'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-n', '-threads', '2', '-ss', str(start / SR),
+                    '-i', str(video_path(vid)), '-map', '0:v:0', '-an', '-frames:v', str(frames), '-c:v', 'libx264',
+                    '-threads', '2', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+                    '-movflags', '+faststart', str(video)], check=True)
+    assert scan.video_info(video)[2] == frames, (video, frames)
+    return dict(row, raw=f'{cid}/raw.flac', routed_clean=f'{cid}/routed_clean.flac',
+                video=f'{cid}/video.mp4', video_frames=frames, audio_samples=end - start, duration_diff_ms=0.)
+
+
+def make_pack(out, rows):
+    folder = out / 'spotcheck_pack'
+    folder.mkdir()
+    with ThreadPoolExecutor(max_workers=len(GPUS)) as executor:
+        samples = list(executor.map(lambda r: spotcheck(out, r), choose_spots(rows)))
+    write_rows(folder / 'manifest.jsonl', samples)
+    return dict(Counter(r['route'] for r in samples))
+
+
+def distribution(rows):
+    result = {}
+    for vid in (*VIDEOS, 'all'):
+        subset = [r for r in rows if vid == 'all' or r['video_id'] == vid]
+        total = sum(r['end_sample'] - r['start_sample'] for r in subset)
+        result[vid] = {}
+        for route in ROUTES:
+            matches = [r for r in subset if r['route'] == route]
+            samples = sum(r['end_sample'] - r['start_sample'] for r in matches)
+            result[vid][route] = dict(count=len(matches), count_share=len(matches) / len(subset),
+                                      duration_sec=samples / SR, duration_share=samples / total)
+    return result
+
+
+def summarize_audit(audit):
+    summary = {}
+    for route in (*KEEP, 'all'):
+        subset = [r for r in audit if route == 'all' or r['route'] == route]
+        if subset:
+            summary[route] = dict(count=len(subset))
+            for mode in ('raw', 'clean'):
+                summary[route][mode] = {key: float(np.mean([r[mode][key] for r in subset])) for key in METRICS}
+            summary[route]['ced_music_reduction'] = float(np.mean([r['ced_music_reduction'] for r in subset]))
+    return summary
+
+
+def union_seconds(intervals):
+    duration, last = 0., 0.
+    for start, end in sorted(intervals):
+        assert 0 < start <= end, (start, end)
+        duration += max(0., end - max(last, start))
+        last = max(last, end)
+    return duration
+
+
+def span(records, *kinds):
+    subset = [r for r in records if not kinds or r['kind'] in kinds]
+    if not subset:
+        return 0.
+    return max(r['end'] for r in subset) - min(r['start'] for r in subset)
+
+
+def timing(phase_a, phase_b, times):
+    times['scan_active'] = span(phase_a)
+    times['visual'] = span(phase_a, 'visual')
+    times['audio'] = span(phase_a, 'ced', 'diarizen', 'sense')
+    times['stage2_active'] = span(phase_b)
+    for key in ('ced', 'diarizen', 'sense', *KEEP):
+        times[key] = span(phase_a + phase_b, key)
+    for name, phase in [('scan', phase_a), ('stage2', phase_b)]:
+        gpu = [r for r in phase if r['gpu'] is not None]
+        times[name + '_cold'] = max(r['ready'] for r in gpu) - min(r['launch'] for r in gpu) if gpu else 0.
+    writes, active = [], []
+    for record in phase_b:
+        pos = record['start']
+        for row in record['result']:
+            active.append((pos, row['write_start']))
+            writes.append((row['write_start'], row['write_end']))
+            pos = row['write_end']
+        active.append((pos, record['end']))
+    times['clip_write_verify'] = union_seconds(writes)
+    times['stage2_compute'] = union_seconds(active)
+    times['steady_compute'] = times['segment'] + times['scan_active'] + times['route'] + times['stage2_compute']
+
+
+def provenance(out):
+    checkpoints = [ROOT / 'weights/r2_av' / name for name in ('sfd_face.pth', 'light_asd.model', 'av_mossformer2.pt')]
+    checkpoints += [ROOT / 'weights/r2_audio' / name for name in (
+        'flow_bsrnn.ckpt', 'last_best_checkpoint_m.pt', 'last_best_checkpoint_g.pt')]
+    checkpoints += [ROOT / 'weights/lane2/valid.loss.ave_5best.pth', ROOT / 'weights/r3_osd/diarizen_s80/pytorch_model.bin',
+                    MODELS / 'SenseVoiceSmall/model.pt', EXTRA / 'models/mispeech/ced-base/model.safetensors',
+                    EXTRA / 'models/facebook/audiobox-aesthetics/checkpoint.pt']
+    inputs = [f for vid in VIDEOS for f in (wav_path(vid), video_path(vid))] + [video_path('s1_xiaoyu', panorama=True)]
+    sources = [*Path(__file__).parent.glob('*.py'), Path(phase1.__file__), ROOT / 'src/denoise/asd_gate.py']
+    files = [*inputs, *checkpoints, *sources, *[ROOT / 'outputs/manifest' / v / 'segments.jsonl' for v in VIDEOS]]
+    return dict(host=socket.gethostname(), command=shlex.join(sys.orig_argv), git_commit=get_git_commit(ROOT),
+                output=str(out), seed=SEED, physical_gpus=GPUS,
+                sha256={str(p): phase1.digest(p) for p in files},
+                config=dict(stride=scan.STRIDE, face_batch=scan.FACE_BATCH, visual_workers=scan.VISUAL_WORKERS,
+                            ced_batch=scan.CED_BATCH, diarizen_batch=scan.DIAR_BATCH, gate=scan.GATE,
+                            context_samples=pool.CONTEXT, window_samples=pool.WINDOW, overlap_samples=pool.OVERLAP,
+                            flow_steps=pool.FLOW_STEPS, batch=pool.BATCH, workers=pool.WORKERS,
+                            speed=pool.SPEED, sample_rate=SR, fps=FPS))
+
+
+def markdown(report):
+    t, total = report['seconds'], report['duration_sec']
+    lines = ['# 四卡直播清洗实测', '',
+             f"{report['host']} · 物理 GPU 0–3 · 5 条 · {total:.3f} s · {report['segments']} 段。"
+             f"保留 {report['kept']} 段，训练标记通过 {report['training']} 段，试听 {sum(report['spots'].values())} 段。", '',
+             '## 墙钟时间', '']
+    stages = [('稳态计算', 'steady_compute'), ('含冷启动至整轨落盘校验', 'through_stitch'),
+              ('全流程含质检、抽检与历史校验', 'end_to_end'), ('切片', 'segment'),
+              ('Stage 0 加载与预热', 'scan_cold'), ('Stage 0 并发扫描', 'scan_active'),
+              ('视觉含右侧双窗', 'visual'), ('音频并发', 'audio'), ('CED', 'ced'), ('SenseVoice', 'sense'),
+              ('DiariZen', 'diarizen'), ('合并逐帧缓存', 'merge'), ('路由', 'route'),
+              ('Stage 2 加载与预热', 'stage2_cold'), ('Stage 2 并发含写盘', 'stage2_active'),
+              *((k.split('_')[0], k) for k in KEEP), ('切片写盘回读并集', 'clip_write_verify'),
+              ('整轨拼接写盘回读', 'stitch'), ('全量质检', 'audit'), ('试听包', 'pack'), ('历史校验', 'history')]
+    phase1.table(lines, ['阶段', '实测秒'], [(name, f'{t[key]:.3f}') for name, key in stages])
+    lines += ['稳态按切片、预热后并发扫描、路由和去除独占写盘时间的并发去噪计，含输入解码与在线特征缓存。'
+              '同一阶段并行项不可相加。全流程从入口启动计至校验和产物摘要完成，含模型加载及进程退出，不计报告自身序列化。', '',
+              '同类负载线性外推，按本次稳态速度和整轨落盘开销估算，冷启动固定一次。质检和历史回放不计入清洗外推。', '']
+    phase1.table(lines, ['输入', '稳态计算 s', '含冷启动至整轨落盘 s'],
+                 [(key, f"{v['steady']:.2f}", f"{v['through_stitch']:.2f}") for key, v in report['projections'].items()])
+    lines += ['## 调度与分流', '', 'S3FD 步长 3、B64、每卡 4 进程。CED B32，DiariZen B8。'
+              'R1 B8、每卡 4 进程，R2 Euler 15 步、B8、每卡 3 进程，尾批按实际窗口数。'
+              'R3 依次执行 TF-GridNet、AV-MossFormer2 TSE、MossFormer2 SR。R0 在 CPU 并行门控。', '']
+    phase1.table(lines, ['路由', '预计卡秒', '物理 GPU', '实际进程数'],
+                 [(k, f"{v:.2f}", str(report['cards'][k]), sum(r['kind'] == k for r in report['workers']))
+                  for k, v in report['card_seconds'].items()])
+    lines += ['单元格为段数（段数占比）和秒数（时长占比）。', '']
+    phase1.table(lines, ['视频', *[r.split('_')[0] for r in KEEP], '无口型丢弃', '歌唱/BGM 丢弃'],
+                 [[vid] + [f"{d[k]['count']} ({d[k]['count_share']:.1%}) · {d[k]['duration_sec']:.3f} ({d[k]['duration_share']:.1%})"
+                           for k in ROUTES] for vid, d in report['routes'].items()])
+    lines += ['每 3 帧实际检测一次，多脸计数只计检测帧，目标窗取最大脸。右窗连续可见至少 5 帧计为稳定，'
+              '重叠为目标与任一稳定右窗同时可见且分数均大于 0.5 的帧占比。', '']
+    phase1.table(lines, ['视频', '目标多脸检测帧', '多人房段', '48 kHz 样本/声道', '时长差 ms', '丢弃区非零样本'],
+                 [(vid, v['multi_face_frames'], v['multi_room_segments'], v['samples'], v['duration_diff_ms'],
+                   v['drop_nonzero_samples']) for vid, v in report['tracks'].items()])
+    history = report['history']
+    lines += ['## 历史 165 段离线校验', '',
+              '仅使用五条源视频冻结清单的原始边界、CED 和 SenseVoice。按原区间计算 DiariZen 并聚合覆盖该区间的 ASD 帧。'
+              'B1/B2/B4 为有效说话，B3/B5 为应拦截。桶标签是历史代理标签，无法逐段确认目标人是否真的说话。'
+              f"保留/丢弃一致 {history['correct']}/{history['total']}（{history['accuracy']:.2%}）。", '']
+    labels = {'speech': 'B1/B2/B4 误杀', 'bgm': 'B3/B5 拦截'}
+    phase1.table(lines, ['桶', '总段', '丢弃', '丢弃率'],
+                 [(labels.get(key, key), g['total'], g['dropped'], '—' if g['rate'] is None else f"{g['rate']:.2%}")
+                  for key, g in history['groups'].items()])
+    lines += ['## 全量保留段质检', '',
+              '各段等权。CED 采用 4 秒窗、2 秒步长，降幅为原始减清洗。PQ、PC 来自 Audiobox。'
+              '原始与清洗分别将所有可见且分数大于 0.5 的帧能量中位数校准至 −24 dBFS。'
+              '漏音和误删以全部帧为分母。', '']
+    phase1.table(lines, ['路由', '段数', '音频', 'CED music', 'PQ', 'PC', 'cal_non_lip_leak', 'cal_lip_drop', '音乐降幅'],
+                 [[key, q['count'], mode] + [f'{q[mode][m]:.5f}' for m in METRICS] +
+                  [f"{q['ced_music_reduction']:.5f}" if mode == 'clean' else '—']
+                  for key, q in report['quality'].items() for mode in ('raw', 'clean')])
+    lines += ['## 抽检与复现', '', ' · '.join(f"{k} {report['spots'].get(k, 0)} 段" for k in ROUTES), '',
+              '试听索引为 `spotcheck_pack/manifest.jsonl`。视频为同步无声目标窗，配套原声与路由结果为无损 FLAC。'
+              'R0 保存原始双声道门控结果，其他保留段为单声道，拼接时复制至双声道。各去噪段前后各取至多 0.5 秒上下文，裁回后门控。', '',
+              f"提交 `{report['git_commit']}`，随机种子 {SEED}。代码、输入与权重 SHA-256 和进程时间见 JSON 报告。", '',
+              f"执行 `{report['command']}`。复跑请指定新的 `--run-name`。", '']
+    return '\n'.join(lines)
+
+
+def run(out):
+    out.mkdir(exist_ok=False)
+    work = out / 'work'
+    work.mkdir()
+    times = {}
+    start = monotonic()
+    rows = [r for vid in VIDEOS for r in segment_video(vid)]
+    for ordinal, row in enumerate(rows, 1):
+        row['ordinal'] = ordinal
+    times['segment'] = monotonic() - start
+    duration = sum(r['end_sample'] - r['start_sample'] for r in rows) / SR
+    groups = scan.visual_jobs(rows)
+    jobs = [('visual', i % len(GPUS), group) for i, group in enumerate(groups)]
+    jobs += [('ced', 0, rows), ('sense', 1, rows), ('diarizen', 2, rows)]
+    print(f'{out}: {duration:.3f} s, {len(rows)} segments. Starting Stage 0.', flush=True)
+    with ExitStack() as stack:
+        phase_a, resident, times['scan_wall'] = run_phase(stack, out, jobs)
+        start = monotonic()
+        scan.merge_visual(groups, out)
+        times['merge'] = monotonic() - start
+        start = monotonic()
+        features = [r['result'] for r in phase_a if r['kind'] != 'visual']
+        routed = combine(rows, out, features)
+        times['route'] = monotonic() - start
+        write_rows(out / 'stage0_routed.jsonl', routed)
+        kept = [r for r in routed if r['route'] in KEEP]
+        weights, cards = pool.allocation(routed)
+        jobs = pool.worker_groups(kept, cards)
+        print(Counter(r['route'] for r in routed), weights, cards, flush=True)
+        phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, [r for r in kept if r['route'] == R0])
+        completed = [entry for record in phase_b for entry in record['result']]
+        assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed)
+        write_rows(work / 'clean_checks.jsonl', completed)
+        start = monotonic()
+        tracks = stitch(out, routed)
+        times['stitch'] = monotonic() - start
+        times['through_stitch'] = monotonic() - PROCESS_START
+        print(f"Stitched and reloaded all five tracks in {times['through_stitch']:.3f} s. Starting audit.", flush=True)
+        start = monotonic()
+        resident['ced'].send('audit')
+        audit_model = resident['ced'].receive('audit')
+        calibration, audit = scan.audit_frames(kept, out, audit_model['result'])
+        write_rows(out / 'quality_audit.jsonl', audit)
+        times['audit'] = monotonic() - start
+        start = monotonic()
+        spots = make_pack(out, routed)
+        times['pack'] = monotonic() - start
+        start = monotonic()
+        historical = history_rows()
+        phase1.save(work / 'history_rows.json', historical)
+        resident['diarizen'].send('history')
+        history_model = resident['diarizen'].receive('history')
+        replay = combine(historical, out, [history_model['result']])
+        write_rows(work / 'history_routed.jsonl', replay)
+        history = history_metrics(replay)
+        times['history'] = monotonic() - start
+    for vid, track in tracks.items():
+        subset = [r for r in routed if r['video_id'] == vid]
+        track.update(multi_face_frames=sum(r['multi_face_frames'] for r in subset),
+                     multi_room_segments=sum(r['room_face_count'] >= 2 for r in subset))
+    timing(phase_a, phase_b, times)
+    steady = times['steady_compute']
+    cold = times['scan_cold'] + times['stage2_cold']
+    projections = {f'{hours} h': dict(steady=steady * hours * 3600 / duration,
+                                      through_stitch=cold + (times['through_stitch'] - cold) * hours * 3600 / duration)
+                   for hours in (1, 10)}
+    workers = [{k: v for k, v in record.items() if k != 'result'}
+               for record in [*phase_a, *phase_b, audit_model, history_model]]
+    report = dict(provenance(out), duration_sec=duration, segments=len(rows), kept=len(kept), workers=workers,
+                  training=sum(r['keep_for_training'] for r in kept), routes=distribution(routed), tracks=tracks,
+                  card_seconds=weights, cards=cards, quality=summarize_audit(audit), calibration=calibration,
+                  history=history, projections=projections, spots=spots, seconds=times,
+                  completed_utc=datetime.now(timezone.utc).isoformat())
+    times['end_to_end'] = monotonic() - PROCESS_START
+    phase1.save(out / 'pipeline_report.json', report)
+    (out / 'pipeline_report.md').write_text(markdown(report), encoding='utf-8')
+    print(f"Finished in {times['end_to_end']:.3f} s. See {out / 'pipeline_report.md'}", flush=True)
+
+
+if __name__ == '__main__':
+    if 'ALL5_JOB' in os.environ:
+        worker(Path(os.environ['ALL5_JOB']))
+    else:
+        if os.environ.setdefault('CUDA_VISIBLE_DEVICES', MASK) != MASK:
+            raise RuntimeError(f'Expected CUDA_VISIBLE_DEVICES={MASK}')
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument('--run-name', type=identifier, default='all5')
+        run(phase1.OUT / parser.parse_args().run_name)
