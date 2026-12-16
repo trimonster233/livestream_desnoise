@@ -1,0 +1,25 @@
+# Media & heavy outputs
+data/live.flv
+data/audio/
+outputs/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.flv
+*.mp4
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Python / venvs
+__pycache__/
+*.pyc
+.venv*/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+logs/
+runs/
