@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 
 REPORTS = Path(__file__).resolve().parents[1] / "outputs" / "reports"
+MEDIA_TYPES = {".flac": "audio/flac", ".mp4": "video/mp4"}
 
 
 def byte_range(header, size):
@@ -92,7 +93,7 @@ class PackHandler(BaseHTTPRequestHandler):
                     return
             length = end - start + 1
             self.send_response(206 if requested is not None else 200)
-            mime = "audio/flac" if file.suffix.lower() == ".flac" else mimetypes.guess_type(file)[0]
+            mime = MEDIA_TYPES.get(file.suffix.lower()) or mimetypes.guess_type(file)[0]
             self.send_header("Content-Type", mime or "application/octet-stream")
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))

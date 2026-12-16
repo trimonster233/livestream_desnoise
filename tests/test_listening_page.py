@@ -1,16 +1,20 @@
 """End-to-end acceptance tests for the live listening pack, using only stdlib."""
 
 from html.parser import HTMLParser
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
-from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
+from urllib.parse import quote, urlsplit
 
-from src.eval.build_listening_page import build_listening_page, render_page
+from scripts.serve_listening_pack import PackHandler
+from src.eval.build_listening_page import LABELS, build_listening_page, render_page
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +37,7 @@ class PageParser(HTMLParser):
         super().__init__()
         self.segments = []
         self.players = []
+        self.videos = []
         self.resources = []
         self.payload = ""
         self.in_payload = False
@@ -43,6 +48,8 @@ class PageParser(HTMLParser):
             self.segments.append(attrs["data-segment"])
         if tag == "audio":
             self.players.append(attrs)
+        if tag == "video":
+            self.videos.append(attrs)
         if tag == "script":
             self.in_payload = attrs.get("type") == "application/json"
         for attr in ("src", "href"):
@@ -177,6 +184,155 @@ class ListeningPackTests(unittest.TestCase):
         for path in ["/../summary.json", "/%2e%2e%2fsummary.json", "/..%5csummary.json"]:
             self.assertEqual(self.request("GET", path)[0], 403)
         self.assertEqual(self.request("GET", "/absent.flac")[0], 404)
+
+
+def write_rows(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+class VideoPackTests(unittest.TestCase):
+    buckets = ["H1_bg_singing_only", "H2_speech_over_bg_singing", "H3_multi_speaker_costream",
+               "H4_paralinguistic_bgm", "H5_pure_inst_or_clean"]
+    candidate = "urgent26_bsrnn_flow_48k"
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.outputs = Path(temp.name)
+        self.pack = self.outputs / "reports/bench_v2/listening_pack"
+        self.pack.mkdir(parents=True)
+        self.video = "口型 #1.mp4"
+        (self.pack / self.video).write_bytes(bytes(range(64)))
+        (self.pack / "clip.flac").touch()
+        runs = {mid: {} for mid in MODELS[:4] + list(LABELS)[11:]}
+        runs[self.candidate].update(active_speech_gain_db=3.5)
+        runs["clapsep"].update(core=True, recommended=True, description="<模型>",
+                               active_speech_gain_db=30, lip_to_nonlip_contrast_db=9.3)
+        runs["tfgridnet_urgent25"].update(core=False, recommended=False, active_speech_gain_db=-18)
+        for run in runs.values():
+            run.update(native_sr=48000, rtf=0.1)
+        (self.pack.parent / "summary.json").write_text(json.dumps({"audio_id": "bench_v2", "runs": runs}))
+        self.segments = [
+            dict(audio_id="bench_v2", segment_id=f"s{i}", start_sec=0, end_sec=2, duration_sec=2,
+                 bucket=bucket, clips={mid: {"path": "clip.flac"} for mid in runs})
+            for i, bucket in enumerate(self.buckets)
+        ]
+        self.segments[0].update(video_path=self.video, note="<闭嘴>", source_id="主播 & A",
+                                v2_bucket=self.buckets[1])
+        self.segments[1].update(bucket="B1_speech_bgm", v2_bucket=self.buckets[1])
+        self.manifest = self.pack / "manifest.jsonl"
+        write_rows(self.manifest, self.segments)
+        self.eval = self.outputs / "eval/bench_v2"
+        diagnostics = dict(activity=dict(ab_pc=0, ab_pq=0, ced_music_mean=0),
+                           anomalies=dict(keep_for_lipsync=True, anomaly_tags=[]),
+                           asr=dict(qwen_asr_text=""), nvasr=dict(nvasr_tags=[]),
+                           omni=dict(has_bgm=True, bgm_has_singer_vocal=True, bgm_level=2, reason_zh=""))
+        for mid in runs:
+            directory = self.eval / mid
+            directory.mkdir(parents=True)
+            for name, values in diagnostics.items():
+                rows = [dict(segment_id=s["segment_id"], **values) for s in self.segments]
+                if name == "activity":
+                    for row, rms in zip(rows, [-90, -10, -22, -27, None]):
+                        row["rms_dbfs"] = rms
+                if name == "anomalies":
+                    rows[0].update(keep_for_lipsync=False, anomaly_tags=["no_target_lip_activity"])
+                write_rows(directory / f"{name}.jsonl", rows)
+        self.asd = [dict(segment_id=s["segment_id"], face_present_ratio=1, lip_active_ratio=i / 10,
+                         asd_score_mean=0.37, non_lip_audio_leak_ratio=0.75, lip_active_audio_drop_ratio=0.1,
+                         video_lip_usable=True) for i, s in enumerate(self.segments)]
+        self.asd[0].update(cal_non_lip_leak=0, cal_lip_drop=0.08)
+        self.asd_path = self.eval / self.candidate / "video_asd.jsonl"
+        write_rows(self.asd_path, reversed(self.asd))
+
+    def build(self):
+        return build_listening_page("bench_v2", self.outputs).read_text(encoding="utf-8")
+
+    def parse(self):
+        html = self.build()
+        parser = PageParser()
+        parser.feed(html)
+        return html, parser, strict_json(parser.payload)
+
+    def test_optional_video_and_buckets(self):
+        html, parser, _ = self.parse()
+        self.assertEqual(len(parser.videos), 1)
+        video = parser.videos[0]
+        self.assertTrue({"muted", "controls", "playsinline"} <= video.keys())
+        self.assertEqual((video["preload"], video["src"]), ("metadata", quote(self.video)))
+        self.assertIn('id="video-sync" type="checkbox" checked', html)
+        self.assertIn("&lt;闭嘴&gt;", html)
+        self.assertIn("主播 &amp; A", html)
+        for i, bucket in enumerate(self.buckets):
+            self.assertIn(f'data-segment="s{i}" data-bucket="{bucket}"', html)
+            self.assertIn(f'data-filter="{bucket}"', html)
+        self.assertIn("H3 · 多人连麦串音（左屏目标）", html)
+
+    def test_video_path_validation(self):
+        outside = self.outputs / "outside.mp4"
+        outside.touch()
+        (self.pack / "link.mp4").symlink_to(outside)
+        for path in [str(self.pack / self.video), "sub/../" + self.video, "link.mp4",
+                     "missing.mp4", "clip.flac", ""]:
+            with self.subTest(path=path):
+                self.segments[0]["video_path"] = path
+                write_rows(self.manifest, self.segments)
+                with self.assertRaisesRegex(ValueError, "Invalid MP4 path"):
+                    self.build()
+
+    def test_asd_alignment_and_chips(self):
+        html, _, payload = self.parse()
+        for seg, row in zip(payload["segments"], self.asd):
+            clip = seg["clips"][self.candidate]
+            self.assertNotIn("lip_active_ratio", seg["clips"]["raw"])
+            for key in row.keys() - {"segment_id"}:
+                self.assertEqual(clip[key], row[key])
+            for key in ["cal_non_lip_leak", "cal_lip_drop"]:
+                self.assertEqual(clip[key], row.get(key))
+        for text in ["闭嘴漏音（校准） 0.000", "闭嘴漏音 0.750", "唇动时丢音（校准） 0.080", "唇动时丢音 0.100",
+                     "唇动占比 0.400", "ASD 均分 0.370", "口型可用 是", "过滤 · 无目标唇动"]:
+            self.assertIn(text, html)
+
+    def test_asd_duplicate_and_missing(self):
+        for rows, error in [(self.asd + self.asd[:1], "duplicate s0"), (self.asd[1:], "missing .*s0")]:
+            with self.subTest(error=error):
+                write_rows(self.asd_path, rows)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.build()
+
+    def test_model_gains_and_overrides(self):
+        html, _, payload = self.parse()
+        models = payload["models"]
+        for mid, expected in [(self.candidate, [3.5] * 5), ("raw", [20, -6, -2, 3, None]),
+                              ("clapsep", [24] * 5), ("tfgridnet_urgent25", [-12] * 5)]:
+            self.assertEqual([s["clips"][mid]["gain_db"] for s in payload["segments"]], expected)
+        self.assertEqual([m["label"] for m in models.values()],
+                         "M0 M8 M5 M4 N1 N2 N3 N4a N4b N5 N6 N6+ N7 N7+ H1 H2 H3".split())
+        self.assertEqual([m["label"] for m in models.values() if m["core"]],
+                         "M0 N2 N3 N5 N7+ H1 H2 H3".split())
+        self.assertEqual({mid for mid, m in models.items() if m["recommended"]}, {"zipenhancer_16k", "clapsep"})
+        for text in ["★ N5 clapsep", "&lt;模型&gt;", "唇动/闭嘴电平差 9.3 dB",
+                     "核心对比 (Raw + N2 + N3 + N5 + N7+ + H1 + H2 + H3)"]:
+            self.assertIn(text, html)
+
+    def test_mp4_range_response(self):
+        # Feed a wire-format HTTP request through the handler without opening a port.
+        request = f"GET /{quote(self.video)} HTTP/1.0\r\nRange: bytes=8-19\r\n\r\n".encode()
+        wire = BytesIO()
+        client = Mock()
+        client.makefile.return_value = BytesIO(request)
+        client.sendall.side_effect = wire.write
+        with patch.object(PackHandler, "log_message"):
+            PackHandler(client, ("127.0.0.1", 0), None, directory=self.pack)
+        client.makefile.return_value = BytesIO(wire.getvalue())
+        with HTTPResponse(client) as response:
+            response.begin()
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers["Content-Type"], "video/mp4")
+            self.assertEqual(response.headers["Content-Range"], "bytes 8-19/64")
+            self.assertEqual(response.headers["Accept-Ranges"], "bytes")
+            self.assertEqual(response.headers["Content-Length"], "12")
+            self.assertEqual(response.read(), bytes(range(8, 20)))
 
 
 if __name__ == "__main__":
