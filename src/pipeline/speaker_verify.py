@@ -9,6 +9,17 @@ import soundfile as sf
 
 from src.denoise.asd_gate import frame_rms_db, smooth_mask_gain
 from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
+from .quality_tags import (
+    DROP_FLAGS,
+    HARD_ALERTS,
+    INFO_FLAGS,
+    RISK_FLAGS,
+    SOFT_ALERTS,
+    TAG_META_ZH,
+    TIER_META_ZH,
+    classify_segment_quality,
+    write_training_manifest,
+)
 from .segmenter import FPS, FRAME, SR, read_span, wav_path
 
 ANCHOR_THR_DB = -58.0

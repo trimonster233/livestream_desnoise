@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
+from .quality_tags import TAG_META_ZH, TIER_META_ZH, classify_segment_quality, write_training_manifest
+
 
 ROUTE_META = {
     "R0_CLEAN_PASSTHROUGH": ("R0 · 干净直通 48k + 软门控", "pass", "原生 48 kHz 直通，免去噪"),
@@ -44,6 +46,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             if l.strip():
                 row = json.loads(l)
                 qa[row["segment_id"]] = row
+    if (run_dir / "final_routed.jsonl").is_file():
+        write_training_manifest(run_dir)
 
     # Calibration gains from pipeline report (so Raw and Routed Clean play at equal active-speech loudness -24 dBFS!)
     cal = report.get("calibration") or {}
@@ -64,28 +68,37 @@ def build_spotcheck_page(run_dir: Path) -> Path:
                 raise ValueError(f"Invalid {key} path for {row['segment_id']}: {rel}")
         q = qa.get(row["segment_id"])
         is_drop = row["route"].startswith("R_DROP")
+        verdict = classify_segment_quality(row, q)
         segments.append({
             **row,
             "qa": q,
+            "verdict": verdict,
             "raw_gain_db": raw_gain,
             "clean_gain_db": 0.0 if is_drop else cln_gain,
         })
 
-    # Order segments by ROUTE_ORDER
+    # Order segments by tier (review first? No, clean -> review -> drop, or route order cleanly)
+    tier_order = {"clean": 0, "review": 1, "drop": 2}
     order_idx = {r: i for i, r in enumerate(ROUTE_ORDER)}
-    segments.sort(key=lambda s: (order_idx.get(s["route"], 99), s["segment_id"]))
+    segments.sort(key=lambda s: (tier_order.get(s["verdict"]["training_tier"], 9), order_idx.get(s["route"], 99), s["segment_id"]))
 
+    by_tier = defaultdict(list)
     by_route = defaultdict(list)
     for s in segments:
+        by_tier[s["verdict"]["training_tier"]].append(s)
         by_route[s["route"]].append(s)
 
     tabs, jumps = [], []
+    for tier_key in ("clean", "review", "drop"):
+        grp = by_tier.get(tier_key)
+        if grp:
+            tabs.append(f'<button type="button" class="tier-tab {tier_key}" data-tier-filter="{tier_key}" aria-pressed="false">{h(TIER_META_ZH[tier_key])} ({len(grp)})</button>')
     for rt in ROUTE_ORDER:
         grp = by_route.get(rt)
         if not grp:
             continue
         title, cls, _ = ROUTE_META[rt]
-        tabs.append(f'<button type="button" data-filter="{h(rt)}" aria-pressed="false">{h(rt)} ({len(grp)})</button>')
+        tabs.append(f'<button type="button" data-filter="{h(rt)}" aria-pressed="false">{h(rt.split("_")[0] if not rt.startswith("R_DROP") else rt)} ({len(grp)})</button>')
         links = " ".join(f'<a href="#seg-{h(s["segment_id"])}">{h(s["segment_id"])}</a>' for s in grp)
         jumps.append(f'<tr><th scope="row"><span class="chip {cls}">{h(title)}</span></th><td>{links}</td><td>{len(grp)}</td></tr>')
 
@@ -95,16 +108,25 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         rt = s["route"]
         rtitle, rcls, rdesc = ROUTE_META.get(rt, (rt, "", ""))
         q = s["qa"]
+        v = s["verdict"]
+        tier = v["training_tier"]
         is_drop = rt.startswith("R_DROP")
-        flag_chips = "".join(chip(f, "filter") for f in (s.get("flags") or []))
+        reason_str = ("：" + " / ".join(v["hard_issues_zh"])) if v["hard_issues_zh"] else ""
+        tier_badge = f'<span class="tier-badge {tier}">{h(v["tier_label_zh"] + reason_str)}</span>'
+
+        flag_chips_list = []
+        for f in (s.get("flags") or []):
+            zh, sev = TAG_META_ZH.get(f, (f, "info"))
+            cls_map = {"pass": "pass", "info": "info", "bad": "bad", "drop": "drop"}
+            flag_chips_list.append(chip(zh, cls_map.get(sev, "info")))
+        flag_chips = "".join(flag_chips_list)
+
         head_chips = " ".join([
             chip(s["video_id"]),
-            chip(f"唇动有效种子 {num(s['valid_seed_ratio'] * 100, 1)}%"),
-            chip(f"门控开启 {num(s['asd_gate_open_ratio'] * 100, 1)}%"),
+            chip(f"唇动 {num(s['valid_seed_ratio'] * 100, 1)}%"),
+            chip(f"门控开 {num(s['asd_gate_open_ratio'] * 100, 1)}%"),
             chip(f"视觉重叠 {num(s['visual_overlap_ratio'] * 100, 1)}%") if s.get("room_face_count", 1) >= 2 else "",
-            chip(f"DiariZen重叠 {num(s['diarizen_overlap_ratio'] * 100, 1)}%"),
             chip(f"CED音乐 {num(s['ced_music'], 3)} / 语音 {num(s['ced_speech'], 3)}"),
-            chip("SenseVoice BGM", "filter") if s.get("sv_has_bgm") else chip("无 SV-BGM", "pass"),
             flag_chips,
         ])
         raw_chips = [chip("原始直播音频")]
@@ -114,37 +136,37 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             raw_chips += [
                 chip(f"CED音乐 {num(qr['ced_music'], 3)}"),
                 chip(f"PQ/PC {num(qr['ab_pq'])} / {num(qr['ab_pc'])}"),
-                chip(f"闭嘴漏音(校准) {num(qr['cal_non_lip_leak'], 3)}", "filter" if qr["cal_non_lip_leak"] > 0.1 else ""),
+                chip(f"闭嘴漏音 {num(qr['cal_non_lip_leak'], 3)}", "filter" if qr["cal_non_lip_leak"] > 0.1 else ""),
             ]
             cln_chips += [
-                chip(f"CED音乐 {num(qc['ced_music'], 3)} (Δ{num(qc['ced_music'] - qr['ced_music'], 3)})", "pass" if qc["ced_music"] < 0.08 else ""),
+                chip(f"CED音乐 {num(qc['ced_music'], 3)} (Δ{num(qc['ced_music'] - qr['ced_music'], 3)})", "pass" if qc["ced_music"] < 0.08 else "bad"),
                 chip(f"PQ/PC {num(qc['ab_pq'])} / {num(qc['ab_pc'])}"),
-                chip(f"闭嘴漏音(校准) {num(qc['cal_non_lip_leak'], 3)}", "pass" if qc["cal_non_lip_leak"] < 0.05 else "filter"),
-                chip(f"唇动误删(校准) {num(qc['cal_lip_drop'], 3)}"),
+                chip(f"闭嘴漏音 {num(qc['cal_non_lip_leak'], 3)}", "pass" if qc["cal_non_lip_leak"] < 0.05 else "bad"),
             ]
             asr_q = q.get("asr") or {}
             spk_q = q.get("speaker") or {}
             if asr_q:
                 od = asr_q.get("onset_del_chars", 0)
                 cln_chips.append(chip(
-                    f"句首丢字 {od} ({asr_q.get('onset_del_text', '')})" if od else "句首丢字 0",
-                    "filter" if od else "pass",
+                    f"句首切字 {od} ({asr_q.get('onset_del_text', '')})" if od else "句首完整",
+                    "bad" if od else "pass",
                 ))
             if spk_q and spk_q.get("post_min_sim") is not None:
                 sim = spk_q["post_min_sim"]
-                cln_chips.append(chip(f"CAM++声纹 {num(sim, 3)}", "pass" if sim >= 0.35 else "filter"))
+                cln_chips.append(chip(f"主播声纹 {num(sim, 3)}", "pass" if sim >= 0.35 else "bad"))
             if spk_q and spk_q.get("muted_islands"):
-                cln_chips.append(chip(f"CAM++静音非主播岛 {spk_q['muted_islands']}", "pass"))
+                cln_chips.append(chip(f"已切非主播岛 {spk_q['muted_islands']} 个", "pass"))
             if spk_q and spk_q.get("sub_muted_spans"):
                 spans_s = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in spk_q["sub_muted_spans"])
-                cln_chips.append(chip(f"CAM++滑窗切除 {spans_s}", "pass"))
+                cln_chips.append(chip(f"已切重叠原唱 {spans_s}", "pass"))
             if spk_q and spk_q.get("omitted_target_islands"):
-                om_s = ", ".join(f"{o['start_sec']:.1f}-{o['end_sec']:.1f}s(sim={o['sim']:.2f})" for o in spk_q["omitted_target_islands"])
-                cln_chips.append(chip(f"疑似漏句 {om_s}", "filter"))
+                om_s = ", ".join(f"{o['start_sec']:.1f}-{o['end_sec']:.1f}s" for o in spk_q["omitted_target_islands"])
+                cln_chips.append(chip(f"疑似漏句 {om_s}", "bad"))
             for al in (q.get("alerts") or []):
-                cln_chips.append(chip(f"告警:{al}", "filter"))
+                zh, sev = TAG_META_ZH.get(al, (al, "bad"))
+                cln_chips.append(chip(zh, "bad" if sev == "bad" else "info"))
         else:
-            cln_chips.append(chip("已被路由/声纹拦截 · 整轨归零静音", "filter"))
+            cln_chips.append(chip("已自动剔除 · 整轨归零静音", "drop"))
 
         raw_chips.append('<span class="chip gain"></span>')
         cln_chips.append('<span class="chip gain"></span>')
@@ -157,11 +179,11 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             clean_text_html = f'<p class="raw-text"><span>清洗后 SenseVoice</span> {h(q["asr"].get("sv_clean_text") or "（空）")}</p>'
 
         cards_html.append(f"""
-        <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}">
+        <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}" data-tier="{tier}">
           <header class="segment-head with-video">
             <div>
               <div class="section-heading">
-                <div><div class="bucket-title {rcls}">{h(rtitle)}</div><h2>{sid}</h2><p class="segment-note">{h(rdesc)}</p></div>
+                <div>{tier_badge} <div class="bucket-title {rcls}">{h(rtitle)}</div><h2>{sid}</h2><p class="segment-note">{h(rdesc)}</p></div>
                 <button class="reset" type="button">↺ 重置到 0s</button>
               </div>
               <div class="meta"><b>{num(s['start_sec'])} – {num(s['end_sec'])} s</b> <span>{num(s['duration_sec'])} 秒</span> {head_chips}</div>
@@ -315,7 +337,17 @@ article{overflow:hidden;margin-bottom:20px;scroll-margin:12px}[hidden]{display:n
 .strip{display:grid;align-items:center;grid-template-columns:minmax(220px,.8fr) minmax(240px,1.2fr) auto;gap:12px}
 .code{color:var(--mint);margin-right:6px}audio{width:100%;height:36px}.listen{color:var(--mint);font-size:13px;border-color:#486152}
 .chips{gap:5px;margin-top:8px}.chip{padding:2px 7px;background:#242d2e;border-radius:4px;font-size:11.5px;color:#c4d0cb}
-.chip.pass,.chip.gain{color:var(--mint);background:#24372d}.chip.filter{color:var(--gold);background:#392f24}
+.chip.pass,.chip.gain{color:var(--mint);background:#1f3829;border:1px solid #325943}
+.chip.info{color:#aebbb6;background:#242c2e;border:1px solid #354144}
+.chip.filter{color:var(--gold);background:#392f24}
+.chip.bad{color:#ff9e9e;background:#442023;border:1px solid #7a353b;font-weight:600}
+.chip.drop{color:#d3a6a6;background:#2d2224;border:1px solid #52383c}
+.tier-badge{display:inline-block;padding:3px 10px;border-radius:5px;font:700 12.5px/1.5 system-ui,"PingFang SC",sans-serif;margin:0 6px 6px 0}
+.tier-badge.clean{background:#1d422d;color:#9cf2bc;border:1px solid #3c7d56}
+.tier-badge.review{background:#522226;color:#ffb0b0;border:1px solid #a6444c}
+.tier-badge.drop{background:#2d2729;color:#c7b2b5;border:1px solid #544346}
+article[data-tier="review"]{border-color:#7a353b}
+article[data-tier="clean"]{border-color:#355945}
 @media(max-width:860px){.overview,.with-video{grid-template-columns:1fr}.strip{grid-template-columns:1fr auto}.model-title{grid-column:1/-1}}
 """
 
@@ -441,13 +473,24 @@ videoSync.addEventListener('change', () => {
   else startVideo(active);
 });
 
-for (const tab of document.querySelectorAll('[data-filter]')) {
+const filterBtns = Array.from(document.querySelectorAll('[data-filter],[data-tier-filter]'));
+function applyFilter(mode, val) {
+  for (const c of cards) {
+    if (!val) c.hidden = false;
+    else if (mode === 'tier') c.hidden = c.dataset.tier !== val;
+    else c.hidden = c.dataset.route !== val;
+  }
+  if (active && clips.get(active).card.hidden) { active.pause(); pauseVideo(clips.get(active)); active = null; }
+  if (activeCard?.hidden) activeCard = cards.find(c => !c.hidden);
+  for (const t of filterBtns) {
+    const match = mode === 'tier' ? t.dataset.tierFilter === val : (t.dataset.filter !== undefined && t.dataset.filter === val);
+    t.setAttribute('aria-pressed', String(match));
+  }
+}
+for (const tab of filterBtns) {
   tab.onclick = () => {
-    filter = tab.dataset.filter;
-    for (const c of cards) c.hidden = !!filter && c.dataset.route !== filter;
-    if (active && clips.get(active).card.hidden) { active.pause(); pauseVideo(clips.get(active)); active = null; }
-    if (activeCard?.hidden) activeCard = cards.find(c => !c.hidden);
-    for (const t of document.querySelectorAll('[data-filter]')) t.setAttribute('aria-pressed', String(t.dataset.filter === filter));
+    if (tab.dataset.tierFilter !== undefined) applyFilter('tier', tab.dataset.tierFilter);
+    else applyFilter('route', tab.dataset.filter);
   };
 }
 for (const card of cards) {

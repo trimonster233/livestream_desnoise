@@ -18,6 +18,7 @@ from src.pipeline.router import R0, R1, R2, R3, SINGING, route_segment
 from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
+    classify_segment_quality,
     compute_boundary_truncation,
     detect_voiced_islands,
     evaluate_audit_alerts,
@@ -242,4 +243,29 @@ def test_sliding_mixed_island_trimmer_and_8gpu_allocation():
         clean=dict(ced_music=0.05, ced_singing=0.003, cal_lip_drop=0.0),
     ))
     assert alerts_omit == ["omitted_streamer_speech"]
+
+    # Unambiguous 3-tier classification: clean | review | drop
+    v_clean = classify_segment_quality(
+        dict(route=R1, keep_for_training=True, flags=["multi_speaker_separated", "campp_partial_mute"]),
+        dict(alerts=["high_lip_drop"]),
+    )
+    assert v_clean["training_tier"] == "clean" and v_clean["hard_issues"] == []
+
+    v_review_alert = classify_segment_quality(
+        dict(route=R2, keep_for_training=True, flags=["campp_partial_mute"]),
+        dict(alerts=["low_speaker_sim", "high_lip_drop"]),
+    )
+    assert v_review_alert["training_tier"] == "review" and v_review_alert["hard_issues"] == ["low_speaker_sim"]
+
+    v_review_border = classify_segment_quality(
+        dict(route=R2, keep_for_training=True, flags=["borderline_singing"]),
+        dict(alerts=[]),
+    )
+    assert v_review_border["training_tier"] == "review" and v_review_border["hard_issues"] == ["borderline_singing"]
+
+    v_drop = classify_segment_quality(
+        dict(route=SINGING, keep_for_training=False, flags=["singing_or_bgm_only"]),
+        None,
+    )
+    assert v_drop["training_tier"] == "drop"
 

@@ -744,9 +744,13 @@ def run(out, gpus=GPUS, videos=VIDEOS):
                 entry['asr'] = asr_map[cid]
                 entry['speaker'] = speaker_map.get(cid, {})
                 entry['alerts'] = verify.evaluate_audit_alerts(entry)
+                verdict = verify.classify_segment_quality(next(r for r in final_kept if r['segment_id'] == cid), entry)
+                entry['training_tier'] = verdict['training_tier']
+                entry['hard_issues'] = verdict['hard_issues']
         else:
             audit_model, audit_asr_rec, calibration, audit = None, None, {}, []
         write_rows(out / 'quality_audit.jsonl', audit)
+        verify.write_training_manifest(out)
         times['audit'] = monotonic() - start
         start = monotonic()
         spots = make_pack(out, final_routed, audit, gpus=gpus)
