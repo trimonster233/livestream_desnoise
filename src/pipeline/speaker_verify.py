@@ -141,16 +141,14 @@ def mute_rejected_islands(
     step = sr // fps
     n_samples = audio.shape[0]
     n_frames = math.ceil(n_samples / step)
-    keep_frames = np.ones(n_frames, dtype=np.bool_)
-    protected = np.zeros(n_frames, dtype=np.bool_)
+    # Once CAM++ confirms non-target singing/vocal leakage in this segment, keep ONLY
+    # verified target islands (+/- 120 ms cushion) so sub-threshold singing tails cannot bleed.
+    keep_frames = np.zeros(n_frames, dtype=np.bool_)
     for isl, rej in zip(islands, rejected, strict=True):
         if not rej:
-            protected[max(0, isl['start_frame'] - 2):min(n_frames, isl['end_frame'] + 2)] = True
-    for isl, rej in zip(islands, rejected, strict=True):
-        if rej:
             lo = max(0, isl['start_frame'] - 3)
             hi = min(n_frames, isl['end_frame'] + 3)
-            keep_frames[lo:hi] &= protected[lo:hi]
+            keep_frames[lo:hi] = True
     gain = smooth_mask_gain(keep_frames, n_samples, sr, fps=fps, fade_ms=fade_ms, floor_db=None)
     out = audio * gain[:, None] if audio.ndim == 2 else audio * gain
     assert out.shape == audio.shape and np.isfinite(out).all()

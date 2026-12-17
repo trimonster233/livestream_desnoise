@@ -143,11 +143,13 @@ def test_speaker_verify_anchor_rejection_and_muting():
     t = np.arange(n_frames * FRAME, dtype=np.float32) / SR
     tone = (0.05 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
     audio[10 * FRAME:30 * FRAME] = tone[10 * FRAME:30 * FRAME]  # rejected burst
+    audio[40 * FRAME:42 * FRAME] = 0.001 * tone[40 * FRAME:42 * FRAME]  # sub-threshold singing tail
     audio[60 * FRAME:85 * FRAME] = tone[60 * FRAME:85 * FRAME]  # kept burst
     islands = detect_voiced_islands(audio, SR, thr_db=-60.0)
     assert len(islands) == 2
     muted = mute_rejected_islands(audio, SR, islands, [True, False], fade_ms=0.0)
     assert not muted[10 * FRAME:30 * FRAME].any()
+    assert not muted[40 * FRAME:42 * FRAME].any()  # sub-threshold bleed also zeroed
     np.testing.assert_allclose(muted[60 * FRAME:85 * FRAME], audio[60 * FRAME:85 * FRAME], atol=1e-6)
 
     # All rejected -> exact zeros
