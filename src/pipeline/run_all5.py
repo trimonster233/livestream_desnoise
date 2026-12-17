@@ -24,14 +24,15 @@ from scripts.cigai77 import bench_phase1 as phase1
 from src.denoise.contract import get_git_commit
 from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
 from . import speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
-from .router import KEEP, R0, R1, R2, R3, ROUTES, SINGING, route_segment
+from .router import KEEP, NO_LIP, R0, R1, R2, R3, R4, ROUTES, SINGING, route_segment
 from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, wav_path, video_path
 
 GPUS = (0, 1, 2, 3)
 ALL_GPUS = (0, 1, 2, 3, 4, 5, 6, 7)
 MASK = ','.join(map(str, GPUS))
 ENVS = dict(phase1.ENVS, **{R1: phase1.ENVS['tfgridnet'], R2: phase1.ENVS['flow'],
-                            R3: phase1.ENVS['flow'], 'refine_asd': phase1.ENVS['visual']})
+                            R3: phase1.ENVS['flow'], R4: ROOT / '.venv-sep',
+                            'refine_asd': phase1.ENVS['visual']})
 SEED = phase1.SEED
 METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
 REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037', 'live_0027', 'live_0029', 's3_xinyi_0002')
@@ -91,6 +92,12 @@ def load_worker(kind, gpu, rows, work):
         wave = scan.clip16(rows[0])
         scan.ced_scan(model, [wave])
         model['aesthetic'].forward([{'path': torch.from_numpy(wave)[None], 'sample_rate': 16000}])
+    elif kind == R4:
+        model = pool.load_singing_vocal()
+        start, _ = pool.context_bounds(rows[0])
+        warm_len = min(SR * 2, rows[0]['total_samples'] - start)
+        raw = read_span(wav_path(rows[0]['video_id']), start, start + warm_len, 2)
+        pool.separate_singing_vocal(model, raw)
     else:
         assert kind in pool.SPEED, kind
         infer = phase1.load_enhancer('flow' if kind == R2 else 'tfgridnet')
@@ -332,13 +339,13 @@ def choose_spots(rows, audit=None):
     changed = True
     while sum(limits.values()) < 20 and changed:
         changed = False
-        for route in (R3, R2, R1, R0, *ROUTES[4:]):
+        for route in (R4, R3, R2, R1, R0, NO_LIP, SINGING):
             if sum(limits.values()) < 20 and len(groups[route]) > limits[route]:
                 limits[route] += 1
                 changed = True
     for route, group in groups.items():
-        feature = {R3: 'visual_overlap_ratio', R0: 'valid_seed_ratio', ROUTES[4]: 'face_present_ratio'}.get(
-            route, 'ced_music')
+        feature = {R3: 'visual_overlap_ratio', R0: 'valid_seed_ratio', R4: 'valid_seed_ratio',
+                   NO_LIP: 'face_present_ratio'}.get(route, 'ced_music')
         group.sort(key=lambda r: (r[feature], r['segment_id']))
         for i in range(limits[route]):
             pick = group[math.floor((i + 0.5) * len(group) / limits[route])]
@@ -514,6 +521,10 @@ def provenance(out, gpus=GPUS, videos=VIDEOS):
                     ROOT / 'weights/r3_osd/campplus/campplus_cn_common.bin',
                     MODELS / 'SenseVoiceSmall/model.pt', EXTRA / 'models/mispeech/ced-base/model.safetensors',
                     EXTRA / 'models/facebook/audiobox-aesthetics/checkpoint.pt']
+    for name in ('big_beta6.ckpt', 'big_beta6.yaml'):
+        cand = ROOT / 'weights/lane1' / name
+        if cand.is_file():
+            checkpoints.append(cand)
     inputs = [f for vid in videos for f in (wav_path(vid), video_path(vid))]
     if 's1_xiaoyu' in videos:
         inputs.append(video_path('s1_xiaoyu', panorama=True))
@@ -542,13 +553,15 @@ def markdown(report):
              f"{report['host']} · {gpu_label} · {len(report['tracks'])} 条 · {total:.3f} s · {report['segments']} 段。"
              f"保留 {report['kept']} 段，训练标记通过 {report['training']} 段，试听 {sum(report['spots'].values())} 段。", '',
              '## 墙钟时间', '']
+    keep_routes = tuple(k for k in KEEP if k in t)
+    all_routes = tuple(k for k in ROUTES if k in next(iter(report['routes'].values())))
     stages = [('稳态计算', 'steady_compute'), ('含冷启动至整轨落盘校验', 'through_stitch'),
               ('全流程含质检、抽检与历史校验', 'end_to_end'), ('切片', 'segment'),
               ('Stage 0 加载与预热', 'scan_cold'), ('Stage 0 并发扫描', 'scan_active'),
               ('视觉含右侧双窗', 'visual'), ('音频并发', 'audio'), ('CED', 'ced'), ('SenseVoice', 'sense'),
               ('DiariZen', 'diarizen'), ('合并逐帧缓存', 'merge'), ('路由', 'route'),
               ('Stage 2 加载与预热', 'stage2_cold'), ('Stage 2 并发含写盘', 'stage2_active'),
-              *((k.split('_')[0], k) for k in KEEP)]
+              *((k.split('_')[0], k) for k in keep_routes)]
     if 'refine_active' in t:
         stages += [('Stage 2b 去噪重算ASD与回溯门控', 'refine_active'),
                    ('Stage 2c CAM++ 声纹核验过滤', 'verify_speaker')]
@@ -567,9 +580,9 @@ def markdown(report):
                  [(k, f"{v:.2f}", str(report['cards'][k]), sum(r['kind'] == k for r in report['workers']))
                   for k, v in report['card_seconds'].items()])
     lines += ['单元格为段数（段数占比）和秒数（时长占比）。', '']
-    phase1.table(lines, ['视频', *[r.split('_')[0] for r in KEEP], '无口型丢弃', '歌唱/BGM 丢弃'],
+    phase1.table(lines, ['视频', *[r.split('_')[0] for r in keep_routes], '无口型丢弃', '歌唱/BGM 丢弃'],
                  [[vid] + [f"{d[k]['count']} ({d[k]['count_share']:.1%}) · {d[k]['duration_sec']:.3f} ({d[k]['duration_share']:.1%})"
-                           for k in ROUTES] for vid, d in report['routes'].items()])
+                           for k in all_routes] for vid, d in report['routes'].items()])
     lines += ['每 3 帧实际检测一次，多脸计数只计检测帧，目标窗取最大脸。右窗连续可见至少 5 帧计为稳定，'
               '重叠为目标与任一稳定右窗同时可见且分数均大于 0.5 的帧占比。', '']
     phase1.table(lines, ['视频', '目标多脸检测帧', '多人房段', '48 kHz 样本/声道', '时长差 ms', '丢弃区非零样本'],
@@ -612,7 +625,7 @@ def markdown(report):
                   w['muted_islands'], f"{w['ced_music']:.3f}", (w['sv_clean_text'] or '')[:24]]
                  for w in al['worst_segments']],
             )
-    lines += ['## 抽检与复现', '', ' · '.join(f"{k} {report['spots'].get(k, 0)} 段" for k in ROUTES), '',
+    lines += ['## 抽检与复现', '', ' · '.join(f"{k} {report['spots'].get(k, 0)} 段" for k in all_routes), '',
               '试听索引为 `spotcheck_pack/manifest.jsonl`。视频为同步无声目标窗，配套原声与路由结果为无损 FLAC。'
               'R0 保存原始双声道门控结果，其他保留段为单声道，拼接时复制至双声道。各去噪段前后各取至多 0.5 秒上下文，裁回后门控。', '',
               f"提交 `{report['git_commit']}`，随机种子 {SEED}。代码、输入与权重 SHA-256 和进程时间见 JSON 报告。", '',
@@ -682,8 +695,9 @@ def run(out, gpus=GPUS, videos=VIDEOS):
                 pool.clean_path(out, r).unlink(missing_ok=True)
                 empty_after_refine.add(r['segment_id'])
 
-        # Stage 2c: CAM++ speaker verification filter on all segments with active signal.
-        verify_candidates = [r for r in kept if r['segment_id'] not in empty_after_refine]
+        # Stage 2c: CAM++ speaker verification filter on kept SPEECH segments with active signal.
+        # Skip R4_SINGING_VOCAL because a streamer's own dry singing has ~0.26-0.30 cosine sim vs speaking anchor.
+        verify_candidates = [r for r in kept if r['route'] != R4 and r['segment_id'] not in empty_after_refine]
         if verify_candidates:
             phase1.save(work / 'verify_rows.json', verify_candidates)
             resident['sense'].send('verify_speaker')

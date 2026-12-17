@@ -7,8 +7,12 @@ R0 = 'R0_CLEAN_PASSTHROUGH'
 R1 = 'R1_STANDARD_SE'
 R2 = 'R2_HEAVY_BGM_FLOW'
 R3 = 'R3_AV_OVERLAP'
-KEEP = (R0, R1, R2, R3)
+R4 = 'R4_SINGING_VOCAL'
+KEEP = (R0, R1, R2, R3, R4)
 ROUTES = (*KEEP, NO_LIP, SINGING)
+
+LIVE_SING_MIN_SEED_RATIO = 0.35
+LIVE_SING_MIN_ASD_MEAN = 0.0
 
 
 def route_segment(row):
@@ -31,8 +35,15 @@ def route_segment(row):
     elif (speech < 0.30 and (music >= 0.20 or singing >= 0.015)) or (
         speech < 0.20 and (bgm or music >= 0.10) and diar_spk == 0
     ):
-        route = SINGING
-        flags.append('singing_or_bgm_only')
+        if (
+            row['valid_seed_ratio'] >= LIVE_SING_MIN_SEED_RATIO
+            and row.get('asd_score_mean', -1.0) > LIVE_SING_MIN_ASD_MEAN
+        ):
+            route = R4
+            flags.append('live_singing_vocal')
+        else:
+            route = SINGING
+            flags.append('singing_or_bgm_only')
     elif (rooms >= 2 and (visual >= 0.05 or diar >= 0.08)) or (rooms == 1 and music < 0.10 and diar >= 0.15):
         route = R3
         flags.append('multi_speaker_separated')
@@ -48,5 +59,7 @@ def route_segment(row):
         flags.append('borderline_singing')
     if low:
         flags.append('low_face_coverage')
-    return dict(row, route=route, flags=flags, borderline_singing=borderline, low_face_coverage=low,
+    content_type = 'singing' if route == R4 else ('speech' if route in KEEP else 'drop')
+    return dict(row, route=route, content_type=content_type, flags=flags,
+                borderline_singing=borderline, low_face_coverage=low,
                 keep_for_training=route in KEEP and not low)

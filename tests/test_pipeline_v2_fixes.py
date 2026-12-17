@@ -14,7 +14,7 @@ from src.denoise.asd_gate import (
     frame_rms_db,
     stabilize_crops,
 )
-from src.pipeline.router import R0, R1, R2, R3, SINGING, route_segment
+from src.pipeline.router import R0, R1, R2, R3, R4, SINGING, route_segment
 from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
@@ -268,4 +268,56 @@ def test_sliding_mixed_island_trimmer_and_8gpu_allocation():
         None,
     )
     assert v_drop["training_tier"] == "drop"
+
+
+def test_r4_live_singing_routing_and_audit():
+    # Streamer singing live on camera (s5_sing_0019 profile) -> R4_SINGING_VOCAL
+    base = dict(
+        segment_id="s5_sing_0019",
+        valid_seed_ratio=0.89,
+        asd_score_mean=2.82,
+        face_present_ratio=1.0,
+        room_face_count=1,
+        visual_overlap_ratio=0.0,
+        diarizen_overlap_ratio=0.0,
+        diarizen_est_speakers=1,
+        ced_speech=0.004,
+        ced_music=0.80,
+        ced_singing=0.074,
+        sv_has_bgm=True,
+    )
+    r_sing = route_segment(base)
+    assert r_sing["route"] == R4 and r_sing["content_type"] == "singing" and r_sing["keep_for_training"]
+    assert "live_singing_vocal" in r_sing["flags"]
+
+    # Background singing while streamer is NOT singing (s5_sing_0004 / live_0039 profile) -> dropped as SINGING
+    r_bgm = route_segment(dict(base, segment_id="s5_sing_0004", valid_seed_ratio=0.07, asd_score_mean=-0.88))
+    assert r_bgm["route"] == SINGING and r_bgm["content_type"] == "drop" and not r_bgm["keep_for_training"]
+
+    # R4 clean acapella singing triggers AudioSet Music/Singing legitimately -> 0 alerts when instrument is low
+    al_ok = evaluate_audit_alerts(dict(
+        route=R4,
+        asr=dict(clean_chars=12, onset_del_chars=0, offset_del_chars=0),
+        speaker={},
+        clean=dict(ced_music=0.35, ced_singing=0.04, ced_instrument=0.0014, cal_lip_drop=0.02),
+    ))
+    assert al_ok == []
+    assert classify_segment_quality(r_sing, dict(alerts=al_ok))["training_tier"] == "clean"
+
+    # R4 with accompaniment instrument bleed -> high_instrument_residual -> review
+    al_inst = evaluate_audit_alerts(dict(
+        route=R4,
+        asr=dict(clean_chars=12, onset_del_chars=0, offset_del_chars=0),
+        speaker={},
+        clean=dict(ced_music=0.60, ced_singing=0.05, ced_instrument=0.03, cal_lip_drop=0.02),
+    ))
+    assert al_inst == ["high_instrument_residual"]
+    assert classify_segment_quality(r_sing, dict(alerts=al_inst))["training_tier"] == "review"
+
+    # 8-GPU allocation assigns GPUs cleanly when R4 is active alongside R1/R2
+    _, cards = pool.allocation(
+        [dict(duration_sec=12.0, route=R1)] * 5 + [dict(duration_sec=12.0, route=R2)] * 15 + [dict(duration_sec=12.0, route=R4)] * 18,
+        gpus=tuple(range(8)),
+    )
+    assert len(cards[R4]) >= 1 and sorted(sum(cards.values(), [])) == list(range(8))
 

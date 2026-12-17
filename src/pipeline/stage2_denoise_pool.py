@@ -13,12 +13,12 @@ from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
 from src.denoise.runners import av_tse_runner as av, sr48k_runner as sr48
 from src.denoise.runners.clearervoice_runner import overlap_add
 from src.denoise.runners.urgent26_runner import OVERLAP_SEC, FLOW_STEPS
-from .router import R0, R1, R2, R3
+from .router import R0, R1, R2, R3, R4
 from .segmenter import FRAME, SR, read_span, wav_path
 from .stage0_scan import BACKTRACK_GATE, BLOCK_FRAMES, GATE, frame_slice, load_cache
 
-SPEED = {R1: 14.16, R2: 2.35, R3: 1.5}
-WORKERS = {R1: 4, R2: 3, R3: 1}
+SPEED = {R1: 14.16, R2: 2.35, R3: 1.5, R4: 16.0}
+WORKERS = {R1: 4, R2: 3, R3: 1, R4: 2}
 BATCH = 8
 CONTEXT = SR // 2
 WINDOW = phase1.CHUNK
@@ -64,7 +64,7 @@ def worker_groups(rows, cards):
 
         def cost(row):
             lo, hi = context_bounds(row)
-            return len(offsets(hi - lo)) if kind != R3 else hi - lo
+            return len(offsets(hi - lo)) if kind not in (R3, R4) else hi - lo
 
         for row in sorted(subset, key=cost, reverse=True):
             index = int(np.argmin(loads))
@@ -195,10 +195,50 @@ def save_ungated(out, row, audio):
                 ctx_samples=expected, channels=1, write_start=start, write_end=monotonic())
 
 
+def load_singing_vocal():
+    import sys
+    from src.denoise.runners import roformer_runner as rr
+
+    msst = str(rr.MSST)
+    if msst not in sys.path:
+        sys.path.insert(0, msst)
+    from models.bs_roformer import MelBandRoformer
+
+    return rr.load_msst('big_beta6', MelBandRoformer)
+
+
+def separate_singing_vocal(model_and_cfg, audio_stereo: np.ndarray) -> np.ndarray:
+    """Extract 48 kHz dry acapella mono vocal from stereo 48 kHz live-singing audio."""
+    from src.denoise.runners import roformer_runner as rr
+
+    model, cfg = model_and_cfg
+    assert audio_stereo.ndim == 2 and audio_stereo.shape[1] == 2 and np.isfinite(audio_stereo).all(), audio_stereo.shape
+    expected = audio_stereo.shape[0]
+    mix44 = np.stack([
+        resample_audio(audio_stereo[:, 0], SR, rr.NATIVE_SR),
+        resample_audio(audio_stereo[:, 1], SR, rr.NATIVE_SR),
+    ], axis=0).astype(np.float32, copy=False)
+    v44 = rr.separate_msst(mix44, model, cfg, bs_roformer=False)
+    mono44 = v44.mean(axis=0).astype(np.float32, copy=False)
+    mono48 = resample_audio(mono44, rr.NATIVE_SR, SR)
+    assert abs(len(mono48) - expected) <= 4, (len(mono48), expected)
+    if len(mono48) < expected:
+        mono48 = np.pad(mono48, (0, expected - len(mono48)))
+    else:
+        mono48 = mono48[:expected]
+    assert mono48.shape == (expected,) and np.isfinite(mono48).all(), mono48.shape
+    return mono48.astype(np.float32, copy=False)
+
+
 def denoise(kind, models, rows, out):
     cache, results = {}, []
     if kind == R0:
         waves = ((read_span(wav_path(r['video_id']), r['start_sample'], r['end_sample'], 2), []) for r in rows)
+    elif kind == R4:
+        waves = (
+            (separate_singing_vocal(models, read_span(wav_path(r['video_id']), *context_bounds(r), 2)), [])
+            for r in rows
+        )
     else:
         infer, cascade = models
         waves = batch_enhance(infer, rows)

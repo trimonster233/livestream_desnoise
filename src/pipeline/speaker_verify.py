@@ -46,6 +46,7 @@ ONSET_WINDOW_POST_SEC = 0.40
 ALERT_SPEAKER_SIM = 0.35
 ALERT_MUSIC_RESIDUAL = 0.15
 ALERT_SINGING_RESIDUAL = 0.015
+ALERT_INSTRUMENT_RESIDUAL = 0.015
 ALERT_LIP_DROP = 0.15
 OMITTED_SPEECH_SIM = 0.50
 OMITTED_SPEECH_DUR_SEC = 0.40
@@ -308,10 +309,15 @@ def evaluate_audit_alerts(record: dict) -> list[str]:
     post_min_sim = spk.get('post_min_sim')
     if post_min_sim is not None and post_min_sim < ALERT_SPEAKER_SIM:
         alerts.append('low_speaker_sim')
-    if clean.get('ced_music', 0.0) >= ALERT_MUSIC_RESIDUAL:
-        alerts.append('high_music_residual')
-    if clean.get('ced_singing', 0.0) >= ALERT_SINGING_RESIDUAL:
-        alerts.append('high_singing_residual')
+    if record.get('route') == 'R4_SINGING_VOCAL':
+        # Pure unaccompanied singing legitimately triggers AudioSet Music/Singing; audit instrument bleed instead.
+        if clean.get('ced_instrument', 0.0) >= ALERT_INSTRUMENT_RESIDUAL:
+            alerts.append('high_instrument_residual')
+    else:
+        if clean.get('ced_music', 0.0) >= ALERT_MUSIC_RESIDUAL:
+            alerts.append('high_music_residual')
+        if clean.get('ced_singing', 0.0) >= ALERT_SINGING_RESIDUAL:
+            alerts.append('high_singing_residual')
     if clean.get('cal_lip_drop', 0.0) >= ALERT_LIP_DROP:
         alerts.append('high_lip_drop')
     if spk.get('omitted_target_islands'):

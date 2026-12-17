@@ -120,10 +120,14 @@ def test_cards_and_process_isolation(monkeypatch):
     with pytest.raises(RuntimeError, match='Unsafe GPU'):
         run.validate_gpu(0)
     for heavy in (R1, R2):
-        rows = [dict(duration_sec=pool.SPEED[k] * (100 if k == heavy else 1), route=k) for k in pool.SPEED]
+        rows = [dict(duration_sec=pool.SPEED[k] * (100 if k == heavy else 1), route=k) for k in (R1, R2, R3)]
         loads, cards = pool.allocation(rows)
         assert loads[heavy] == pytest.approx(100) and len(cards[heavy]) == 2
         assert sorted(sum(cards.values(), [])) == list(range(4))
+        rows4 = [dict(duration_sec=pool.SPEED[k] * (100 if k == heavy else 1), route=k) for k in pool.SPEED]
+        loads8, cards8 = pool.allocation(rows4, gpus=tuple(range(8)))
+        assert loads8[heavy] == pytest.approx(100) and len(cards8[heavy]) >= 2
+        assert sorted(sum(cards8.values(), [])) == list(range(8))
     assert pool.allocation([dict(route=R0)])[1] == {k: [] for k in pool.SPEED}
 
 

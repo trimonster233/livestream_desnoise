@@ -17,8 +17,9 @@ ROUTE_META = {
     "R1_STANDARD_SE": ("R1 · 常规去噪 (TF-GridNet 48k + 门控)", "pass", "H1 判别式 48k 主力，快且保真"),
     "R2_HEAVY_BGM_FLOW": ("R2 · 重度原唱 (BSRNN-Flow 48k + 门控)", "pass", "H2 流匹配 48k N=15，强原唱专杀"),
     "R3_AV_OVERLAP": ("R3 · 多人同刻重叠 (AV-TSE 级联 + 门控)", "pass", "H3 TFGridNet→AV_MossFormer2_TSE→SR48k"),
+    "R4_SINGING_VOCAL": ("R4 · 主播清唱提取 (Mel-RoFormer 48k + 门控)", "pass", "Mel-Band RoFormer big_beta6 去伴奏留纯清唱"),
     "R_DROP_NO_LIP": ("DROP · 无有效目标口型（自动剔除）", "filter", "闭嘴纯原唱 / 非目标连麦队友，输出归零"),
-    "R_DROP_SINGING_OR_BGM": ("DROP · 歌唱 / 纯 BGM（自动剔除）", "filter", "主播唱歌或纯音乐段，输出归零"),
+    "R_DROP_SINGING_OR_BGM": ("DROP · 纯BGM / 背景原唱（自动剔除）", "filter", "主播未唱的纯伴奏或背景原唱，输出归零"),
 }
 ROUTE_ORDER = tuple(ROUTE_META)
 
@@ -122,6 +123,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         flag_chips = "".join(flag_chips_list)
 
         head_chips = " ".join([
+            chip("🎤 清唱" if rt == "R4_SINGING_VOCAL" else ("🗣️ 说话" if not is_drop else "🔇 剔除"), "pass" if not is_drop else "drop"),
             chip(s["video_id"]),
             chip(f"唇动 {num(s['valid_seed_ratio'] * 100, 1)}%"),
             chip(f"门控开 {num(s['asd_gate_open_ratio'] * 100, 1)}%"),
@@ -134,12 +136,14 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         if q:
             qr, qc = q["raw"], q["clean"]
             raw_chips += [
-                chip(f"CED音乐 {num(qr['ced_music'], 3)}"),
+                chip(f"CED乐器 {num(qr['ced_instrument'], 4)}" if rt == "R4_SINGING_VOCAL" else f"CED音乐 {num(qr['ced_music'], 3)}"),
                 chip(f"PQ/PC {num(qr['ab_pq'])} / {num(qr['ab_pc'])}"),
                 chip(f"闭嘴漏音 {num(qr['cal_non_lip_leak'], 3)}", "filter" if qr["cal_non_lip_leak"] > 0.1 else ""),
             ]
             cln_chips += [
-                chip(f"CED音乐 {num(qc['ced_music'], 3)} (Δ{num(qc['ced_music'] - qr['ced_music'], 3)})", "pass" if qc["ced_music"] < 0.08 else "bad"),
+                (chip(f"CED乐器 {num(qc['ced_instrument'], 4)} (Δ{num(qc['ced_instrument'] - qr['ced_instrument'], 4)})", "pass" if qc["ced_instrument"] < 0.015 else "bad")
+                 if rt == "R4_SINGING_VOCAL" else
+                 chip(f"CED音乐 {num(qc['ced_music'], 3)} (Δ{num(qc['ced_music'] - qr['ced_music'], 3)})", "pass" if qc["ced_music"] < 0.08 else "bad")),
                 chip(f"PQ/PC {num(qc['ab_pq'])} / {num(qc['ab_pc'])}"),
                 chip(f"闭嘴漏音 {num(qc['cal_non_lip_leak'], 3)}", "pass" if qc["cal_non_lip_leak"] < 0.05 else "bad"),
             ]

@@ -6,6 +6,7 @@ HARD_ALERTS = (
     'low_speaker_sim',
     'high_music_residual',
     'high_singing_residual',
+    'high_instrument_residual',
     'onset_truncation',
     'offset_truncation',
     'empty_clean_asr',
@@ -19,7 +20,7 @@ DROP_FLAGS = (
     'refined_asd_empty',
     'speaker_mismatch_dropped',
 )
-INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute')
+INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute', 'live_singing_vocal')
 
 # severity in {'pass' (good/fixed), 'info' (neutral reference), 'bad' (hard issue -> review), 'drop' (auto-dropped)}.
 TAG_META_ZH = {
@@ -32,6 +33,7 @@ TAG_META_ZH = {
     'low_speaker_sim': ('声纹偏低·疑似残唱/变声', 'bad'),
     'high_music_residual': ('音乐残留偏高', 'bad'),
     'high_singing_residual': ('歌声残留偏高', 'bad'),
+    'high_instrument_residual': ('伴奏乐器残留偏高', 'bad'),
     'onset_truncation': ('句首切字', 'bad'),
     'offset_truncation': ('句尾切字', 'bad'),
     'empty_clean_asr': ('清洗后转写为空', 'bad'),
@@ -39,6 +41,7 @@ TAG_META_ZH = {
     'high_lip_drop': ('停顿偏多(仅供参考)', 'info'),
     'multi_speaker_separated': ('已做多人视听分离', 'pass'),
     'campp_partial_mute': ('已自动切除背景原唱', 'pass'),
+    'live_singing_vocal': ('主播清唱提取', 'pass'),
 }
 
 TIER_META_ZH = {
@@ -117,6 +120,10 @@ def write_training_manifest(run_dir) -> Path:
             end_sec=row['end_sec'],
             duration_sec=row['duration_sec'],
             route=row['route'],
+            content_type=row.get('content_type') or (
+                'singing' if row['route'] == 'R4_SINGING_VOCAL'
+                else ('drop' if str(row['route']).startswith('R_DROP') else 'speech')
+            ),
             training_tier=verdict['training_tier'],
             tier_label_zh=verdict['tier_label_zh'],
             hard_issues=verdict['hard_issues'],
