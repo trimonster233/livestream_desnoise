@@ -41,7 +41,8 @@ def video_info(path):
 
 def visual_jobs(rows, *, gpus=phase1.GPUS):
     tasks = []
-    for vid in VIDEOS:
+    videos = tuple(dict.fromkeys(row['video_id'] for row in rows))
+    for vid in videos:
         samples = next(row['total_samples'] for row in rows if row['video_id'] == vid)
         for pane in PANES if vid == 's1_xiaoyu' else ['target']:
             path = video_path(vid, panorama=pane != 'target')
@@ -255,7 +256,8 @@ def refine_visual_and_gate(net, rows, out, *, crops_dir=None, cache_root=None):
 def merge_visual(groups, out):
     cache = out / 'light_asd'
     cache.mkdir()
-    for vid in VIDEOS:
+    videos = tuple(dict.fromkeys(t['video_id'] for group in groups for t in group))
+    for vid in videos:
         data = {}
         for pane in PANES if vid == 's1_xiaoyu' else ['target']:
             parts = sorted((t for group in groups for t in group if t['video_id'] == vid and t['pane'] == pane),
@@ -348,7 +350,8 @@ def diar_scan(gpu, rows):
     from .osd import detect_overlap_diarizen
 
     result = {}
-    for vid in VIDEOS:
+    videos = tuple(dict.fromkeys(row['video_id'] for row in rows))
+    for vid in videos:
         subset = [row for row in rows if row['video_id'] == vid]
         if subset:
             for entry in detect_overlap_diarizen(wav_path(vid), subset, gpu=gpu, batch_size=DIAR_BATCH):
@@ -421,6 +424,8 @@ def frame_energy(audio):
 def audit_frames(rows, out, listeners):
     from .stage2_denoise_pool import clean_path
 
+    if not rows:
+        return {}, []
     frames = {'raw': {}, 'clean': {}}
     cache = {}
     for row in rows:

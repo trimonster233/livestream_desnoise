@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 from html import escape
 import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
@@ -137,6 +138,9 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             if spk_q and spk_q.get("sub_muted_spans"):
                 spans_s = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in spk_q["sub_muted_spans"])
                 cln_chips.append(chip(f"CAM++滑窗切除 {spans_s}", "pass"))
+            if spk_q and spk_q.get("omitted_target_islands"):
+                om_s = ", ".join(f"{o['start_sec']:.1f}-{o['end_sec']:.1f}s(sim={o['sim']:.2f})" for o in spk_q["omitted_target_islands"])
+                cln_chips.append(chip(f"疑似漏句 {om_s}", "filter"))
             for al in (q.get("alerts") or []):
                 cln_chips.append(chip(f"告警:{al}", "filter"))
         else:
@@ -195,9 +199,16 @@ def build_spotcheck_page(run_dir: Path) -> Path:
     kept_segs = int(report.get("kept", 0))
     dropped_segs = total_segs - kept_segs
     drop_pct = 100.0 * dropped_segs / max(1, total_segs)
-    qall = report["quality"]["all"]
+    n_vids = len(report.get("tracks") or {}) or 5
+    vid_names = ", ".join(report.get("tracks") or ())
+    qall = (report.get("quality") or {}).get("all")
     al_sum = report.get("alerts") or {}
     al_chip = f'<b class="rec">独立告警 {al_sum["alerted_segments"]}/{al_sum["total_checked"]} 段</b>' if al_sum else ""
+    q_chips = (
+        f'<b class="rec">漏音 {num(qall["raw"]["cal_non_lip_leak"]*100, 1)}% → {num(qall["clean"]["cal_non_lip_leak"]*100, 1)}%</b>'
+        f'<b class="rec">CED音乐 {num(qall["raw"]["ced_music"], 3)} → {num(qall["clean"]["ced_music"], 3)}</b>'
+        if qall else '<b class="rec">全部片段已被拦截归零</b>'
+    )
     speed_chips = (
         f'<b class="rec">v2 关键用例验证 {total_segs} 段 ({num(sec.get("key_cases_wall", 0.0), 1)}s)</b>'
         if is_key_mode else
@@ -208,8 +219,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         f'基于 5 条完整直播精选 <b>{total_segs} 条关键回归与代表段</b>（含 4 条问题回归 + 3 条低声纹风险段 + 全 6 类路由）→ '
         f'v2（修复 A–F + CAM++ 声纹过滤）保留 <b>{kept_segs} 段</b>、拦截 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>。'
         if is_key_mode else
-        f'5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ {n_gpus} 卡自动分流保留 <b>{kept_segs} 段</b>、'
-        f'丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含回归案例、异常告警段与全部 6 类路由）。'
+        f'{n_vids} 条完整直播（{h(vid_names) or "all5"} · {total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ {n_gpus} 卡自动分流保留 <b>{kept_segs} 段</b>、'
+        f'丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含异常告警段与各类路由代表）。'
     )
     payload = json.dumps({
         "segments": [{"segment_id": s["segment_id"], "route": s["route"],
@@ -218,13 +229,12 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>5 视频{gpu_zh}分流清洗效果抽检工作台 (v2)</title><style>{CSS}</style></head><body><main>
+<title>{n_vids} 视频{gpu_zh}分流清洗效果抽检工作台 (v2)</title><style>{CSS}</style></head><body><main>
 <header class="mast"><div class="crumb"><i class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></i>
-  {gpu_zh}分流清洗 v2 <span>/</span> {'23 条关键用例复核' if is_key_mode else f'5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检'}</div>
+  {gpu_zh}分流清洗 v2 <span>/</span> {'23 条关键用例复核' if is_key_mode else f'{n_vids} 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检'}</div>
   <div class="stats">
     {speed_chips}
-    <b class="rec">漏音 {num(qall['raw']['cal_non_lip_leak']*100, 1)}% → {num(qall['clean']['cal_non_lip_leak']*100, 1)}%</b>
-    <b class="rec">CED音乐 {num(qall['raw']['ced_music'], 3)} → {num(qall['clean']['ced_music'], 3)}</b>
+    {q_chips}
     {al_chip}
   </div>
 </header>
@@ -258,6 +268,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
     try:
         with tmp_f:
             tmp_f.write(html)
+        os.chmod(tmp, 0o644)
         tmp.replace(page)
     finally:
         tmp.unlink(missing_ok=True)

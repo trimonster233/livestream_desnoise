@@ -50,6 +50,13 @@ def parse_gpus(spec: str) -> tuple[int, ...]:
     return vals
 
 
+def parse_videos(spec: str) -> tuple[str, ...]:
+    vals = tuple(identifier(tok.strip()) for tok in spec.split(',') if tok.strip())
+    if not vals or len(vals) != len(set(vals)):
+        raise ValueError(f'Invalid --videos specification: {spec!r}')
+    return vals
+
+
 def validate_gpu(gpu, allowed=None):
     valid = GPUS if allowed is None else tuple(allowed)
     if type(gpu) is not int or gpu not in valid or os.environ.get('CUDA_VISIBLE_DEVICES') != str(gpu):
@@ -233,8 +240,9 @@ def run_phase(stack, out, jobs, passthrough=None, *, gpus=GPUS):
     return records, resident, monotonic() - started
 
 
-def combine(rows, out, features):
-    caches = {vid: scan.load_cache(out, vid) for vid in VIDEOS}
+def combine(rows, out, features, videos=None):
+    vids = tuple(dict.fromkeys(r['video_id'] for r in rows)) if videos is None else tuple(videos)
+    caches = {vid: scan.load_cache(out, vid) for vid in vids}
     result = []
     ids = {r['segment_id'] for r in rows}
     for mapping in features:
@@ -247,11 +255,12 @@ def combine(rows, out, features):
     return result
 
 
-def stitch(out, rows):
+def stitch(out, rows, videos=None):
     folder = out / 'stitched'
     folder.mkdir()
+    vids = tuple(dict.fromkeys(r['video_id'] for r in rows)) if videos is None else tuple(videos)
     results = {}
-    for vid in VIDEOS:
+    for vid in vids:
         subset = [r for r in rows if r['video_id'] == vid]
         total = sf.info(wav_path(vid)).frames
         track = np.zeros((total, 2), dtype=np.int16)
@@ -320,9 +329,13 @@ def choose_spots(rows, audit=None):
 
     groups = {route: [row for row in rows if row['route'] == route] for route in ROUTES}
     limits = {route: min(3, len(group)) for route, group in groups.items()}
-    for route in (R3, R2, R1, R0, *ROUTES[4:]):
-        if sum(limits.values()) < 20 and len(groups[route]) > limits[route]:
-            limits[route] += 1
+    changed = True
+    while sum(limits.values()) < 20 and changed:
+        changed = False
+        for route in (R3, R2, R1, R0, *ROUTES[4:]):
+            if sum(limits.values()) < 20 and len(groups[route]) > limits[route]:
+                limits[route] += 1
+                changed = True
     for route, group in groups.items():
         feature = {R3: 'visual_overlap_ratio', R0: 'valid_seed_ratio', ROUTES[4]: 'face_present_ratio'}.get(
             route, 'ced_music')
@@ -387,9 +400,10 @@ def make_pack(out, rows, audit=None, *, gpus=GPUS):
     return dict(Counter(r['route'] for r in samples))
 
 
-def distribution(rows):
+def distribution(rows, videos=None):
+    vids = tuple(dict.fromkeys(r['video_id'] for r in rows)) if videos is None else tuple(videos)
     result = {}
-    for vid in (*VIDEOS, 'all'):
+    for vid in (*vids, 'all'):
         subset = [r for r in rows if vid == 'all' or r['video_id'] == vid]
         total = sum(r['end_sample'] - r['start_sample'] for r in subset)
         result[vid] = {}
@@ -492,7 +506,7 @@ def timing(phase_a, phase_b, times, phase_refine=(), verify_rec=None):
     )
 
 
-def provenance(out, gpus=GPUS):
+def provenance(out, gpus=GPUS, videos=VIDEOS):
     checkpoints = [ROOT / 'weights/r2_av' / name for name in ('sfd_face.pth', 'light_asd.model', 'av_mossformer2.pt')]
     checkpoints += [ROOT / 'weights/r2_audio' / name for name in (
         'flow_bsrnn.ckpt', 'last_best_checkpoint_m.pt', 'last_best_checkpoint_g.pt')]
@@ -500,9 +514,13 @@ def provenance(out, gpus=GPUS):
                     ROOT / 'weights/r3_osd/campplus/campplus_cn_common.bin',
                     MODELS / 'SenseVoiceSmall/model.pt', EXTRA / 'models/mispeech/ced-base/model.safetensors',
                     EXTRA / 'models/facebook/audiobox-aesthetics/checkpoint.pt']
-    inputs = [f for vid in VIDEOS for f in (wav_path(vid), video_path(vid))] + [video_path('s1_xiaoyu', panorama=True)]
+    inputs = [f for vid in videos for f in (wav_path(vid), video_path(vid))]
+    if 's1_xiaoyu' in videos:
+        inputs.append(video_path('s1_xiaoyu', panorama=True))
     sources = [*Path(__file__).parent.glob('*.py'), Path(phase1.__file__), ROOT / 'src/denoise/asd_gate.py']
-    files = [*inputs, *checkpoints, *sources, *[ROOT / 'outputs/manifest' / v / 'segments.jsonl' for v in VIDEOS]]
+    manifests = [ROOT / 'outputs/manifest' / v / 'segments.jsonl' for v in videos
+                 if (ROOT / 'outputs/manifest' / v / 'segments.jsonl').is_file()]
+    files = [*inputs, *checkpoints, *sources, *manifests]
     return dict(host=socket.gethostname(), command=shlex.join(sys.orig_argv), git_commit=get_git_commit(ROOT),
                 output=str(out), seed=SEED, physical_gpus=tuple(gpus),
                 sha256={str(p): phase1.digest(p) for p in files},
@@ -521,7 +539,7 @@ def markdown(report):
     gpu_label = f'物理 GPU {pg[0]}–{pg[-1]}' if pg == tuple(range(pg[0], pg[-1] + 1)) else f'物理 GPU {",".join(map(str, pg))}'
     title_prefix = {4: '四卡', 8: '八卡'}.get(len(pg), f'{len(pg)}卡')
     lines = [f'# {title_prefix}直播清洗实测', '',
-             f"{report['host']} · {gpu_label} · 5 条 · {total:.3f} s · {report['segments']} 段。"
+             f"{report['host']} · {gpu_label} · {len(report['tracks'])} 条 · {total:.3f} s · {report['segments']} 段。"
              f"保留 {report['kept']} 段，训练标记通过 {report['training']} 段，试听 {sum(report['spots'].values())} 段。", '',
              '## 墙钟时间', '']
     stages = [('稳态计算', 'steady_compute'), ('含冷启动至整轨落盘校验', 'through_stitch'),
@@ -557,23 +575,25 @@ def markdown(report):
     phase1.table(lines, ['视频', '目标多脸检测帧', '多人房段', '48 kHz 样本/声道', '时长差 ms', '丢弃区非零样本'],
                  [(vid, v['multi_face_frames'], v['multi_room_segments'], v['samples'], v['duration_diff_ms'],
                    v['drop_nonzero_samples']) for vid, v in report['tracks'].items()])
-    history = report['history']
-    lines += ['## 历史 165 段离线校验', '',
-              '仅使用五条源视频冻结清单的原始边界、CED 和 SenseVoice。按原区间计算 DiariZen 并聚合覆盖该区间的 ASD 帧。'
-              'B1/B2/B4 为有效说话，B3/B5 为应拦截。桶标签是历史代理标签，无法逐段确认目标人是否真的说话。'
-              f"保留/丢弃一致 {history['correct']}/{history['total']}（{history['accuracy']:.2%}）。", '']
-    labels = {'speech': 'B1/B2/B4 误杀', 'bgm': 'B3/B5 拦截'}
-    phase1.table(lines, ['桶', '总段', '丢弃', '丢弃率'],
-                 [(labels.get(key, key), g['total'], g['dropped'], '—' if g['rate'] is None else f"{g['rate']:.2%}")
-                  for key, g in history['groups'].items()])
-    lines += ['## 全量保留段质检', '',
-              '各段等权。CED 采用 4 秒窗、2 秒步长，降幅为原始减清洗。PQ、PC 来自 Audiobox。'
-              '原始与清洗分别将所有可见且分数大于 0.5 的帧能量中位数校准至 −24 dBFS。'
-              '漏音和误删以全部帧为分母。', '']
-    phase1.table(lines, ['路由', '段数', '音频', 'CED music', 'PQ', 'PC', 'cal_non_lip_leak', 'cal_lip_drop', '音乐降幅'],
-                 [[key, q['count'], mode] + [f'{q[mode][m]:.5f}' for m in METRICS] +
-                  [f"{q['ced_music_reduction']:.5f}" if mode == 'clean' else '—']
-                  for key, q in report['quality'].items() for mode in ('raw', 'clean')])
+    history = report.get('history')
+    if history:
+        lines += ['## 历史 165 段离线校验', '',
+                  '仅使用五条源视频冻结清单的原始边界、CED 和 SenseVoice。按原区间计算 DiariZen 并聚合覆盖该区间的 ASD 帧。'
+                  'B1/B2/B4 为有效说话，B3/B5 为应拦截。桶标签是历史代理标签，无法逐段确认目标人是否真的说话。'
+                  f"保留/丢弃一致 {history['correct']}/{history['total']}（{history['accuracy']:.2%}）。", '']
+        labels = {'speech': 'B1/B2/B4 误杀', 'bgm': 'B3/B5 拦截'}
+        phase1.table(lines, ['桶', '总段', '丢弃', '丢弃率'],
+                     [(labels.get(key, key), g['total'], g['dropped'], '—' if g['rate'] is None else f"{g['rate']:.2%}")
+                      for key, g in history['groups'].items()])
+    if report.get('quality'):
+        lines += ['## 全量保留段质检', '',
+                  '各段等权。CED 采用 4 秒窗、2 秒步长，降幅为原始减清洗。PQ、PC 来自 Audiobox。'
+                  '原始与清洗分别将所有可见且分数大于 0.5 的帧能量中位数校准至 −24 dBFS。'
+                  '漏音和误删以全部帧为分母。', '']
+        phase1.table(lines, ['路由', '段数', '音频', 'CED music', 'PQ', 'PC', 'cal_non_lip_leak', 'cal_lip_drop', '音乐降幅'],
+                     [[key, q['count'], mode] + [f'{q[mode][m]:.5f}' for m in METRICS] +
+                      [f"{q['ced_music_reduction']:.5f}" if mode == 'clean' else '—']
+                      for key, q in report['quality'].items() for mode in ('raw', 'clean')])
     if 'alerts' in report:
         al = report['alerts']
         lines += ['## 独立反作弊质检与异常告警', '',
@@ -600,13 +620,14 @@ def markdown(report):
     return '\n'.join(lines)
 
 
-def run(out, gpus=GPUS):
+def run(out, gpus=GPUS, videos=VIDEOS):
+    videos = tuple(videos)
     out.mkdir(exist_ok=False)
     work = out / 'work'
     work.mkdir()
     times = {}
     start = monotonic()
-    rows = [r for vid in VIDEOS for r in segment_video(vid)]
+    rows = [r for vid in videos for r in segment_video(vid)]
     for ordinal, row in enumerate(rows, 1):
         row['ordinal'] = ordinal
     times['segment'] = monotonic() - start
@@ -615,7 +636,7 @@ def run(out, gpus=GPUS):
     jobs = [('visual', gpus[i % len(gpus)], group) for i, group in enumerate(groups)]
     jobs += [('ced', gpus[0], rows), ('sense', gpus[min(1, len(gpus) - 1)], rows),
              ('diarizen', gpus[min(2, len(gpus) - 1)], rows)]
-    print(f'{out}: {duration:.3f} s, {len(rows)} segments, GPUs={gpus}. Starting Stage 0.', flush=True)
+    print(f'{out}: {duration:.3f} s, {len(rows)} segments, videos={videos}, GPUs={gpus}. Starting Stage 0.', flush=True)
     with ExitStack() as stack:
         phase_a, resident, times['scan_wall'] = run_phase(stack, out, jobs, gpus=gpus)
         start = monotonic()
@@ -623,16 +644,20 @@ def run(out, gpus=GPUS):
         times['merge'] = monotonic() - start
         start = monotonic()
         features = [r['result'] for r in phase_a if r['kind'] != 'visual']
-        routed = combine(rows, out, features)
+        routed = combine(rows, out, features, videos=videos)
         times['route'] = monotonic() - start
         write_rows(out / 'stage0_routed.jsonl', routed)
         kept = [r for r in routed if r['route'] in KEEP]
         weights, cards = pool.allocation(routed, gpus=gpus)
         jobs = pool.worker_groups(kept, cards)
+        r0_rows = [r for r in kept if r['route'] == R0]
         print(Counter(r['route'] for r in routed), weights, cards, flush=True)
-        phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, [r for r in kept if r['route'] == R0], gpus=gpus)
-        completed_s2 = [entry for record in phase_b for entry in record['result']]
-        assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed_s2)
+        if jobs or r0_rows:
+            phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, r0_rows, gpus=gpus)
+            completed_s2 = [entry for record in phase_b for entry in record['result']]
+            assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed_s2)
+        else:
+            phase_b, completed_s2, times['stage2_wall'] = [], [], 0.
 
         # Stage 2b: Re-score R1/R2/R3 segments with Light-ASD on denoised audio + backtrack gating.
         r123 = [r for r in kept if r['route'] != R0]
@@ -659,10 +684,13 @@ def run(out, gpus=GPUS):
 
         # Stage 2c: CAM++ speaker verification filter on all segments with active signal.
         verify_candidates = [r for r in kept if r['segment_id'] not in empty_after_refine]
-        phase1.save(work / 'verify_rows.json', verify_candidates)
-        resident['sense'].send('verify_speaker')
-        verify_rec = resident['sense'].receive('verify_speaker')
-        speaker_map = verify_rec['result']
+        if verify_candidates:
+            phase1.save(work / 'verify_rows.json', verify_candidates)
+            resident['sense'].send('verify_speaker')
+            verify_rec = resident['sense'].receive('verify_speaker')
+            speaker_map = verify_rec['result']
+        else:
+            verify_rec, speaker_map = None, {}
 
         # Build final_routed incorporating refined-ASD & CAM++ speaker-mismatch drops.
         final_routed = []
@@ -696,38 +724,44 @@ def run(out, gpus=GPUS):
         write_rows(work / 'clean_checks.jsonl', completed_s2)
 
         start = monotonic()
-        tracks = stitch(out, final_routed)
+        tracks = stitch(out, final_routed, videos=videos)
         times['stitch'] = monotonic() - start
         times['through_stitch'] = monotonic() - PROCESS_START
-        print(f"Stitched and reloaded all five tracks in {times['through_stitch']:.3f} s. Starting independent audit.", flush=True)
+        print(f"Stitched and reloaded {len(videos)} track(s) in {times['through_stitch']:.3f} s. Starting independent audit.", flush=True)
 
         # Independent audit: run CED+Audiobox (GPU 0) and SenseVoice onset-truncation (GPU 1) in parallel!
         start = monotonic()
-        phase1.save(work / 'audit_rows.json', final_kept)
-        resident['ced'].send('audit')
-        resident['sense'].send('audit_asr')
-        audit_model = resident['ced'].receive('audit')
-        audit_asr_rec = resident['sense'].receive('audit_asr')
-        asr_map = audit_asr_rec['result']
-        calibration, audit = scan.audit_frames(final_kept, out, audit_model['result'])
-        for entry in audit:
-            cid = entry['segment_id']
-            entry['asr'] = asr_map[cid]
-            entry['speaker'] = speaker_map.get(cid, {})
-            entry['alerts'] = verify.evaluate_audit_alerts(entry)
+        if final_kept:
+            phase1.save(work / 'audit_rows.json', final_kept)
+            resident['ced'].send('audit')
+            resident['sense'].send('audit_asr')
+            audit_model = resident['ced'].receive('audit')
+            audit_asr_rec = resident['sense'].receive('audit_asr')
+            asr_map = audit_asr_rec['result']
+            calibration, audit = scan.audit_frames(final_kept, out, audit_model['result'])
+            for entry in audit:
+                cid = entry['segment_id']
+                entry['asr'] = asr_map[cid]
+                entry['speaker'] = speaker_map.get(cid, {})
+                entry['alerts'] = verify.evaluate_audit_alerts(entry)
+        else:
+            audit_model, audit_asr_rec, calibration, audit = None, None, {}, []
         write_rows(out / 'quality_audit.jsonl', audit)
         times['audit'] = monotonic() - start
         start = monotonic()
         spots = make_pack(out, final_routed, audit, gpus=gpus)
         times['pack'] = monotonic() - start
         start = monotonic()
-        historical = history_rows()
-        phase1.save(work / 'history_rows.json', historical)
-        resident['diarizen'].send('history')
-        history_model = resident['diarizen'].receive('history')
-        replay = combine(historical, out, [history_model['result']])
-        write_rows(work / 'history_routed.jsonl', replay)
-        history = history_metrics(replay)
+        if videos == VIDEOS:
+            historical = history_rows()
+            phase1.save(work / 'history_rows.json', historical)
+            resident['diarizen'].send('history')
+            history_model = resident['diarizen'].receive('history')
+            replay = combine(historical, out, [history_model['result']], videos=videos)
+            write_rows(work / 'history_routed.jsonl', replay)
+            history = history_metrics(replay)
+        else:
+            history_model, history = None, None
         times['history'] = monotonic() - start
     for vid, track in tracks.items():
         subset = [r for r in final_routed if r['video_id'] == vid]
@@ -740,11 +774,12 @@ def run(out, gpus=GPUS):
                                       through_stitch=cold + (times['through_stitch'] - cold) * hours * 3600 / duration)
                    for hours in (1, 10)}
     workers = [{k: v for k, v in record.items() if k != 'result'}
-               for record in [*phase_a, *phase_b, *phase_refine, verify_rec, audit_model, audit_asr_rec, history_model]]
+               for record in [*phase_a, *phase_b, *phase_refine, verify_rec, audit_model, audit_asr_rec, history_model]
+               if record is not None]
     alerts = summarize_alerts(audit)
-    report = dict(provenance(out, gpus), duration_sec=duration, segments=len(rows), kept=len(final_kept), workers=workers,
-                  training=sum(r['keep_for_training'] for r in final_kept), routes=distribution(final_routed),
-                  stage0_routes=distribution(routed), tracks=tracks,
+    report = dict(provenance(out, gpus, videos=videos), duration_sec=duration, segments=len(rows), kept=len(final_kept), workers=workers,
+                  training=sum(r['keep_for_training'] for r in final_kept), routes=distribution(final_routed, videos=videos),
+                  stage0_routes=distribution(routed, videos=videos), tracks=tracks,
                   card_seconds=weights, cards=cards, quality=summarize_audit(audit), alerts=alerts,
                   calibration=calibration, history=history, projections=projections, spots=spots, seconds=times,
                   completed_utc=datetime.now(timezone.utc).isoformat())
@@ -761,9 +796,11 @@ if __name__ == '__main__':
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--run-name', type=identifier, default='all5')
         parser.add_argument('--gpus', default=MASK, help='Comma-separated physical GPUs, e.g. 0,1,2,3 or 0,1,2,3,4,5,6,7')
+        parser.add_argument('--videos', default=','.join(VIDEOS), help='Comma-separated video IDs, e.g. s5_sing')
         args = parser.parse_args()
         gpus = parse_gpus(args.gpus)
+        videos = parse_videos(args.videos)
         expected_mask = ','.join(map(str, gpus))
         if os.environ.setdefault('CUDA_VISIBLE_DEVICES', expected_mask) != expected_mask:
             raise RuntimeError(f'Expected CUDA_VISIBLE_DEVICES={expected_mask}')
-        run(phase1.OUT / args.run_name, gpus=gpus)
+        run(phase1.OUT / args.run_name, gpus=gpus, videos=videos)

@@ -36,6 +36,9 @@ ALERT_SPEAKER_SIM = 0.35
 ALERT_MUSIC_RESIDUAL = 0.15
 ALERT_SINGING_RESIDUAL = 0.015
 ALERT_LIP_DROP = 0.15
+OMITTED_SPEECH_SIM = 0.50
+OMITTED_SPEECH_DUR_SEC = 0.40
+OMITTED_SPEECH_DROP_DB = 15.0
 
 
 def detect_voiced_islands(
@@ -300,6 +303,8 @@ def evaluate_audit_alerts(record: dict) -> list[str]:
         alerts.append('high_singing_residual')
     if clean.get('cal_lip_drop', 0.0) >= ALERT_LIP_DROP:
         alerts.append('high_lip_drop')
+    if spk.get('omitted_target_islands'):
+        alerts.append('omitted_streamer_speech')
     return alerts
 
 
@@ -338,7 +343,10 @@ def _embed_waves(campp_model, waves_16k: list[np.ndarray]) -> np.ndarray:
 def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
     """Run CAM++ island verification per video on gated clean_segments and mute non-streamer leaks."""
     from . import stage2_denoise_pool as pool
+    from .router import R0
 
+    if not rows:
+        return {}
     by_video = {}
     for row in rows:
         by_video.setdefault(row['video_id'], []).append(row)
@@ -474,6 +482,7 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                     path.unlink(missing_ok=True)
 
             kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
+            final_mono = updated.mean(axis=1) if updated.ndim == 2 else updated
             results[cid] = dict(
                 anchor_ref_db=round(ref_med_db, 2),
                 scan_thr_db=round(scan_thr_db, 2),
@@ -488,7 +497,45 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                 write_start=t_write,
                 write_end=monotonic(),
                 islands=island_records,
+                omitted_target_islands=[],
             )
+            audio_map[cid] = (path, wav, final_mono, row)
+
+        # Read-only audit: flag single-person segments where an audible target-speaker island in
+        # ungated audio was completely silenced by ASD gating (e.g., lip occlusion).
+        omit_waves, omit_meta = [], []
+        for row in vrows:
+            cid = row['segment_id']
+            if row.get('room_face_count', 1) != 1 or row.get('route') == R0 or results[cid]['all_muted']:
+                continue
+            ug_path = pool.ungated_path(out, row)
+            if not ug_path.is_file():
+                continue
+            ctx_lo, ctx_hi = pool.context_bounds(row)
+            ug_ctx = read_span(ug_path, 0, ctx_hi - ctx_lo, 1)[:, 0]
+            seg_ug = ug_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
+            cl_db = frame_rms_db(audio_map[cid][2], SR, FPS)
+            for isl in detect_voiced_islands(seg_ug, SR, thr_db=ANCHOR_THR_DB):
+                s_f, e_f = isl['start_frame'], isl['end_frame']
+                cl_active = float((cl_db[s_f:e_f] > -65.0).mean()) if e_f > s_f else 0.0
+                if (
+                    cl_active < 0.25
+                    and isl['dur_sec'] >= OMITTED_SPEECH_DUR_SEC
+                    and isl['peak_db'] > ref_med_db - OMITTED_SPEECH_DROP_DB
+                ):
+                    omit_waves.append(_island_wave_16k(seg_ug, SR, isl))
+                    omit_meta.append((cid, isl))
+        if omit_waves:
+            omit_sims = (_embed_waves(campp_model, omit_waves) @ anchor).tolist()
+            for (cid, isl), sim in zip(omit_meta, omit_sims, strict=True):
+                if sim >= OMITTED_SPEECH_SIM:
+                    results[cid]['omitted_target_islands'].append(dict(
+                        start_sec=round(isl['start_sec'], 2),
+                        end_sec=round(isl['end_sec'], 2),
+                        dur_sec=round(isl['dur_sec'], 2),
+                        peak_db=round(isl['peak_db'], 2),
+                        sim=round(float(sim), 4),
+                    ))
     return results
 
 
@@ -514,6 +561,8 @@ def audit_asr_truncation(sv_model, rows: list[dict], out) -> dict:
     from . import stage2_denoise_pool as pool
     from .router import R0
 
+    if not rows:
+        return {}
     results = {}
     for row in rows:
         cid, vid = row['segment_id'], row['video_id']

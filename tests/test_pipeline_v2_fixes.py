@@ -221,8 +221,11 @@ def test_sliding_mixed_island_trimmer_and_8gpu_allocation():
 
     # 8-GPU allocation uses all 8 GPUs and allows R3 up to 2 cards
     assert run.parse_gpus('0,1,2,3,4,5,6,7') == tuple(range(8))
+    assert run.parse_videos('s5_sing') == ('s5_sing',)
     with pytest.raises(ValueError):
         run.parse_gpus('0,8')
+    with pytest.raises(ValueError):
+        run.parse_videos('s5_sing,s5_sing')
     rows = [
         *[dict(duration_sec=11.0, route=R1) for _ in range(42)],
         *[dict(duration_sec=11.0, route=R2) for _ in range(15)],
@@ -231,4 +234,12 @@ def test_sliding_mixed_island_trimmer_and_8gpu_allocation():
     _, cards8 = pool.allocation(rows, gpus=tuple(range(8)))
     assert sorted(sum(cards8.values(), [])) == list(range(8))
     assert len(cards8[R3]) == 2
+
+    # Read-only omitted_streamer_speech audit alert fires when omitted_target_islands is non-empty
+    alerts_omit = evaluate_audit_alerts(dict(
+        asr=dict(clean_chars=4, onset_del_chars=0, offset_del_chars=0),
+        speaker=dict(post_min_sim=0.72, omitted_target_islands=[dict(start_sec=2.56, end_sec=3.52, sim=0.651)]),
+        clean=dict(ced_music=0.05, ced_singing=0.003, cal_lip_drop=0.0),
+    ))
+    assert alerts_omit == ["omitted_streamer_speech"]
 
