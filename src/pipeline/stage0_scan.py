@@ -7,8 +7,13 @@ import sys
 import numpy as np
 
 from scripts.cigai77 import bench_phase1 as phase1
-from src.denoise.asd_gate import _frame_masks, DEFAULT_MIN_SEED_FRAMES
-from src.denoise.contract import EVAL_16K_SR, resample_audio
+from src.denoise.asd_gate import (
+    _frame_masks,
+    apply_asd_soft_gate,
+    DEFAULT_MIN_SEED_FRAMES,
+    stabilize_crops,
+)
+from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
 from src.denoise.runners import av_tse_runner as av
 from src.eval import eval_video_asd as asd
 from .segmenter import FPS, FRAME, SR, VIDEOS, read_span, video_path, wav_path
@@ -17,9 +22,12 @@ STRIDE, FACE_BATCH, VISUAL_WORKERS = 3, 64, 4
 CED_BATCH, DIAR_BATCH = 32, 8
 # Preserve the alignment of every 1..6 second Light-ASD context across jobs.
 BLOCK_FRAMES = math.lcm(*asd.CONTEXT_SECONDS) * FPS
+ASD_HALO_FRAMES = max(asd.CONTEXT_SECONDS) * FPS
 PANES = {'target': None, 'upper': (320, 256, 320, 0), 'lower': (320, 256, 320, 256)}
 GATE = dict(high_score=0.5, low_score=-0.25, min_seed_frames=DEFAULT_MIN_SEED_FRAMES,
             collar_frames=6, fade_ms=80.0, floor_db=None)
+BACKTRACK_GATE = dict(GATE, backtrack_max_frames=30, backtrack_floor_db=-50.0,
+                      backtrack_drop_db=18.0, backtrack_score_guard=-1.5, backtrack_margin_frames=2)
 
 
 def video_info(path):
@@ -142,19 +150,102 @@ def decode_crops(task, detector):
     return crops[span], visible[span], multi[span]
 
 
+def load_light_asd():
+    import torch
+
+    sys.path.insert(0, str(asd.REPOS / 'Light-ASD'))
+    from loss import lossAV, lossV
+    from model.Model import ASD_Model
+
+    net = torch.nn.ModuleDict({'model': ASD_Model(), 'lossAV': lossAV(), 'lossV': lossV()})
+    net.load_state_dict(torch.load(av.WEIGHTS / 'light_asd.model', map_location='cpu', weights_only=True))
+    return net.eval().cuda()
+
+
 def scan_visual(models, tasks, work):
     detector, net = models
     for task in tasks:
-        crops, visible, multi = decode_crops(task, detector)
         start, end = task['start'], task['end']
-        raw = read_span(wav_path(task['video_id']), start * FRAME, min(end * FRAME, task['samples']), 2)
-        scores = phase1.visual_scores(net, raw.mean(axis=1), crops)
+        asd_first = max(0, start - ASD_HALO_FRAMES)
+        asd_last = min(task['count'], end + ASD_HALO_FRAMES)
+        halo_task = dict(task, start=asd_first, end=asd_last)
+        crops_h, visible_h, multi_h = decode_crops(halo_task, detector)
+        raw_h = read_span(wav_path(task['video_id']), asd_first * FRAME, min(asd_last * FRAME, task['samples']), 2)
+        scores_h = phase1.visual_scores(net, raw_h.mean(axis=1), stabilize_crops(crops_h), overlap=True)
+        core = slice(start - asd_first, end - asd_first)
+        crops, visible, multi, scores = crops_h[core], visible_h[core], multi_h[core], scores_h[core]
         assert crops.shape == (end - start, av.FACE_SIZE, av.FACE_SIZE) and crops.dtype == np.uint8, task
         assert visible.shape == scores.shape == multi.shape == (end - start,) and np.isfinite(scores).all(), task
         np.savez(work / (task['name'] + '.npz'), visible=visible, scores=scores, multi=multi)
         if task['pane'] == 'target':
             np.save(work / (task['name'] + '.npy'), crops, allow_pickle=False)
     return [task['name'] for task in tasks]
+
+
+def refine_visual_and_gate(net, rows, out):
+    """Re-score kept R1/R2/R3 segments with Light-ASD on denoised audio, then apply backtrack gating."""
+    import soundfile as sf
+    from time import monotonic
+    from . import stage2_denoise_pool as pool
+
+    cache = {}
+    refined_dir = out / 'work' / 'refined_asd'
+    refined_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for row in rows:
+        vid, cid = row['video_id'], row['segment_id']
+        if vid not in cache:
+            cache[vid] = load_cache(out, vid)
+        ctx_lo, ctx_hi = pool.context_bounds(row)
+        ungated_path = pool.ungated_path(out, row)
+        ungated_ctx = read_span(ungated_path, 0, ctx_hi - ctx_lo, 1)[:, 0]
+
+        total_frames = len(cache[vid]['visible'])
+        seg_first = row['start_sample'] // FRAME
+        seg_last = math.ceil(row['end_sample'] / FRAME)
+        a_first = max(0, math.ceil(ctx_lo / FRAME))
+        a_last = total_frames if ctx_hi == row['total_samples'] else min(total_frames, ctx_hi // FRAME)
+        assert 0 <= a_first <= seg_first < seg_last <= a_last <= total_frames, (cid, a_first, seg_first, seg_last, a_last)
+
+        s0 = a_first * FRAME - ctx_lo
+        s1 = min(ctx_hi, a_last * FRAME) - ctx_lo
+        audio_slice = ungated_ctx[s0:s1]
+        assert 0 <= (a_last - a_first) * FRAME - len(audio_slice) < FRAME, (cid, len(audio_slice), a_first, a_last)
+
+        crops_h = pool.target_crops(out / 'work', vid, a_first, a_last)
+        denoised_h = phase1.visual_scores(net, audio_slice, stabilize_crops(crops_h), overlap=True)
+        denoised_scores = denoised_h[seg_first - a_first:seg_last - a_first]
+
+        span = frame_slice(row)
+        visible = cache[vid]['visible'][span]
+        raw_scores = cache[vid]['scores'][span]
+        assert denoised_scores.shape == raw_scores.shape == visible.shape, (cid, denoised_scores.shape, raw_scores.shape)
+
+        _, _, valid_den = _frame_masks(visible, denoised_scores, GATE['high_score'], GATE['low_score'],
+                                       GATE['collar_frames'], GATE['min_seed_frames'])
+        fallback = not valid_den.any() and row['valid_seed_frame_count'] >= GATE['min_seed_frames']
+        gate_scores = np.maximum(raw_scores, denoised_scores) if fallback else denoised_scores
+
+        seg_audio = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
+        length = row['end_sample'] - row['start_sample']
+        assert seg_audio.dtype == np.float32 and len(seg_audio) == length and np.isfinite(seg_audio).all(), cid
+        gated, info = apply_asd_soft_gate(seg_audio, SR, visible, gate_scores, **BACKTRACK_GATE)
+        assert validate_waveform(gated, SR, length / SR) == 0., (cid, gated.shape)
+
+        np.savez(refined_dir / f'{cid}.npz', visible=visible, raw_scores=raw_scores,
+                 denoised_scores=denoised_scores, gate_scores=gate_scores, fallback=np.bool_(fallback))
+
+        path = pool.clean_path(out, row)
+        t_write = monotonic()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(path, gated, SR, subtype='PCM_16')
+        saved = read_span(path, 0, length, 1)
+        assert sf.info(path).frames == length and sf.info(path).subtype == 'PCM_16', path
+        assert saved.size == gated.size, (path, saved.shape)
+        results.append(dict(segment_id=cid, duration_diff_ms=0., samples=length, channels=1,
+                            write_start=t_write, write_end=monotonic(),
+                            asd_refine_fallback=bool(fallback), has_signal=bool(saved.any()), **info))
+    return results
 
 
 def merge_visual(groups, out):

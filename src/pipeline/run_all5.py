@@ -23,16 +23,17 @@ import soundfile as sf
 from scripts.cigai77 import bench_phase1 as phase1
 from src.denoise.contract import get_git_commit
 from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
-from . import stage0_scan as scan, stage2_denoise_pool as pool
-from .router import R0, R1, R2, R3, KEEP, ROUTES, route_segment
+from . import speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
+from .router import KEEP, R0, R1, R2, R3, ROUTES, SINGING, route_segment
 from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, wav_path, video_path
 
 GPUS = (0, 1, 2, 3)
 MASK = ','.join(map(str, GPUS))
 ENVS = dict(phase1.ENVS, **{R1: phase1.ENVS['tfgridnet'], R2: phase1.ENVS['flow'],
-                            R3: phase1.ENVS['flow']})
+                            R3: phase1.ENVS['flow'], 'refine_asd': phase1.ENVS['visual']})
 SEED = phase1.SEED
 METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
+REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037')
 
 
 def write_rows(path, rows):
@@ -53,13 +54,21 @@ def load_worker(kind, gpu, rows, work):
         task = dict(rows[0], start=0, end=FPS * 2)
         crops, _, _ = scan.decode_crops(task, model[0])
         raw = read_span(wav_path(task['video_id']), 0, task['end'] * FRAME, 2)
-        phase1.visual_scores(model[1], raw.mean(axis=1), crops)
+        phase1.visual_scores(model[1], raw.mean(axis=1), scan.stabilize_crops(crops), overlap=True)
+    elif kind == 'refine_asd':
+        model = scan.load_light_asd()
+        dummy_crops = np.full((FPS, 112, 112), 128, dtype=np.uint8)
+        phase1.visual_scores(model, np.zeros(SR, dtype=np.float32), dummy_crops, overlap=True)
     elif kind == 'diarizen':
         scan.diar_scan(gpu, rows[:scan.DIAR_BATCH])  # osd._diarizen is process-cached
         model = gpu
     elif kind == 'sense':
-        model = scan.load_sense()
-        scan.sense_scan(model, rows[:1])
+        from .osd import _campplus
+        sv_model = scan.load_sense()
+        scan.sense_scan(sv_model, rows[:1])
+        campp_model = _campplus(gpu)
+        verify._embed_waves(campp_model, [np.zeros(verify.MIN_CAMP_SAMPLES, dtype=np.float32)])
+        model = (sv_model, campp_model)
     elif kind == 'ced':
         import torch
         model = scan.load_listeners()
@@ -83,11 +92,17 @@ def load_worker(kind, gpu, rows, work):
 def execute(kind, model, rows, out):
     if kind == 'visual':
         return scan.scan_visual(model, rows, out / 'work')
+    if kind == 'refine_asd':
+        return scan.refine_visual_and_gate(model, rows, out)
     if kind == 'ced':
         features = scan.ced_scan(model, [scan.clip16(r) for r in rows])
         return {r['segment_id']: f for r, f in zip(rows, features, strict=True)}
     if kind == 'sense':
-        return scan.sense_scan(model, rows)
+        return scan.sense_scan(model[0], rows)
+    if kind == 'verify_speaker':
+        return verify.verify_all_speakers(model[1], rows, out)
+    if kind == 'audit_asr':
+        return verify.audit_asr_truncation(model[0], rows, out)
     if kind in ('diarizen', 'history'):
         return scan.diar_scan(model, rows)
     if kind == 'audit':
@@ -102,7 +117,7 @@ def worker(path):
     import torch
 
     assert torch.cuda.device_count() == 1 and 'ZW-M890P' in torch.cuda.get_device_name(0), gpu
-    torch.backends.cudnn.enabled = kind in ('visual', 'diarizen')
+    torch.backends.cudnn.enabled = kind in ('visual', 'diarizen', 'refine_asd')
     torch.set_num_threads(2)
     random.seed(SEED)
     np.random.seed(SEED)
@@ -117,8 +132,10 @@ def worker(path):
             command = line.strip()
             if command == 'history' and kind == 'diarizen':
                 rows = phase1.read(path.parent / 'history_rows.json')
-            elif command == 'audit' and kind == 'ced':
-                rows = [r for r in read_rows(out / 'stage0_routed.jsonl') if r['route'] in KEEP]
+            elif command == 'verify_speaker' and kind == 'sense':
+                rows = phase1.read(path.parent / 'verify_rows.json')
+            elif command in ('audit', 'audit_asr') and kind in ('ced', 'sense'):
+                rows = phase1.read(path.parent / 'audit_rows.json')
             elif command != kind:
                 raise ValueError((path, command))
             torch.cuda.reset_peak_memory_stats()
@@ -196,7 +213,7 @@ def run_phase(stack, out, jobs, passthrough=None):
         records.append(dict(kind=R0, gpu=None, start=begin, end=monotonic(), count=len(result), result=result))
     for proc in workers:
         records.append(proc.receive(proc.kind))
-        if proc.kind in ('ced', 'diarizen'):
+        if proc.kind in ('ced', 'diarizen', 'sense'):
             resident[proc.kind] = proc
         else:
             proc.process.stdin.close()
@@ -282,20 +299,47 @@ def history_metrics(rows):
     return dict(groups=report, total=len(rows), correct=correct, accuracy=correct / len(rows))
 
 
-def choose_spots(rows):
+def choose_spots(rows, audit=None):
+    by_id = {row['segment_id']: row for row in rows}
+    chosen, seen = [], set()
+    # Always pin known regression clips first.
+    for cid in REGRESSION_IDS:
+        if cid in by_id and cid not in seen:
+            chosen.append(by_id[cid])
+            seen.add(cid)
+
     groups = {route: [row for row in rows if row['route'] == route] for route in ROUTES}
     limits = {route: min(3, len(group)) for route, group in groups.items()}
     for route in (R3, R2, R1, R0, *ROUTES[4:]):
         if sum(limits.values()) < 20 and len(groups[route]) > limits[route]:
             limits[route] += 1
-    chosen = []
     for route, group in groups.items():
-        # Cover the middle and both sides of the route's score distribution.
         feature = {R3: 'visual_overlap_ratio', R0: 'valid_seed_ratio', ROUTES[4]: 'face_present_ratio'}.get(
             route, 'ced_music')
         group.sort(key=lambda r: (r[feature], r['segment_id']))
         for i in range(limits[route]):
-            chosen.append(group[math.floor((i + 0.5) * len(group) / limits[route])])
+            pick = group[math.floor((i + 0.5) * len(group) / limits[route])]
+            if pick['segment_id'] not in seen:
+                chosen.append(pick)
+                seen.add(pick['segment_id'])
+
+    # Surface up to 4 additional worst alerted segments so defects are never hidden.
+    if audit:
+        alerted = [a for a in audit if a.get('alerts')]
+        alerted.sort(key=lambda a: (
+            -len(a['alerts']),
+            -a.get('asr', {}).get('onset_del_chars', 0),
+            a.get('speaker', {}).get('post_min_sim') if a.get('speaker', {}).get('post_min_sim') is not None else 1.0,
+            -a['clean']['ced_music'],
+            a['segment_id'],
+        ))
+        added_alerts = 0
+        for a in alerted:
+            cid = a['segment_id']
+            if cid in by_id and cid not in seen and added_alerts < 4 and len(chosen) < 26:
+                chosen.append(by_id[cid])
+                seen.add(cid)
+                added_alerts += 1
     assert len(chosen) == len({r['segment_id'] for r in chosen})
     return chosen
 
@@ -324,11 +368,11 @@ def spotcheck(out, row):
                 video=f'{cid}/video.mp4', video_frames=frames, audio_samples=end - start, duration_diff_ms=0.)
 
 
-def make_pack(out, rows):
+def make_pack(out, rows, audit=None):
     folder = out / 'spotcheck_pack'
     folder.mkdir()
     with ThreadPoolExecutor(max_workers=len(GPUS)) as executor:
-        samples = list(executor.map(lambda r: spotcheck(out, r), choose_spots(rows)))
+        samples = list(executor.map(lambda r: spotcheck(out, r), choose_spots(rows, audit)))
     write_rows(folder / 'manifest.jsonl', samples)
     return dict(Counter(r['route'] for r in samples))
 
@@ -375,18 +419,55 @@ def span(records, *kinds):
     return max(r['end'] for r in subset) - min(r['start'] for r in subset)
 
 
-def timing(phase_a, phase_b, times):
+def summarize_alerts(audit):
+    counts = Counter(alert for row in audit for alert in (row.get('alerts') or ()))
+    alerted = [row for row in audit if row.get('alerts')]
+    alerted.sort(key=lambda a: (
+        -len(a['alerts']),
+        -a.get('asr', {}).get('onset_del_chars', 0),
+        a.get('speaker', {}).get('post_min_sim') if a.get('speaker', {}).get('post_min_sim') is not None else 1.0,
+        -a['clean']['ced_music'],
+        a['segment_id'],
+    ))
+    worst = [dict(
+        segment_id=a['segment_id'], route=a['route'], alerts=a['alerts'],
+        onset_del_chars=a.get('asr', {}).get('onset_del_chars', 0),
+        onset_del_text=a.get('asr', {}).get('onset_del_text', ''),
+        sv_clean_text=a.get('asr', {}).get('sv_clean_text', ''),
+        post_min_sim=a.get('speaker', {}).get('post_min_sim'),
+        muted_islands=a.get('speaker', {}).get('muted_islands', 0),
+        ced_music=round(a['clean']['ced_music'], 4),
+        ced_singing=round(a['clean']['ced_singing'], 4),
+        cal_lip_drop=round(a['clean']['cal_lip_drop'], 4),
+    ) for a in alerted[:12]]
+    post_sims = [a['speaker']['post_min_sim'] for a in audit
+                 if a.get('speaker', {}).get('post_min_sim') is not None]
+    return dict(
+        total_checked=len(audit),
+        alerted_segments=len(alerted),
+        alert_counts=dict(counts),
+        total_muted_islands=sum(a.get('speaker', {}).get('muted_islands', 0) for a in audit),
+        onset_del_segments=sum(a.get('asr', {}).get('onset_del_chars', 0) >= 1 for a in audit),
+        min_post_speaker_sim=round(min(post_sims), 4) if post_sims else None,
+        median_post_speaker_sim=round(float(np.median(post_sims)), 4) if post_sims else None,
+        worst_segments=worst,
+    )
+
+
+def timing(phase_a, phase_b, times, phase_refine=(), verify_rec=None):
     times['scan_active'] = span(phase_a)
     times['visual'] = span(phase_a, 'visual')
     times['audio'] = span(phase_a, 'ced', 'diarizen', 'sense')
     times['stage2_active'] = span(phase_b)
+    times['refine_active'] = span(phase_refine) if phase_refine else 0.
+    times['verify_speaker'] = (verify_rec['end'] - verify_rec['start']) if verify_rec else 0.
     for key in ('ced', 'diarizen', 'sense', *KEEP):
         times[key] = span(phase_a + phase_b, key)
-    for name, phase in [('scan', phase_a), ('stage2', phase_b)]:
+    for name, phase in [('scan', phase_a), ('stage2', phase_b), ('refine', phase_refine)]:
         gpu = [r for r in phase if r['gpu'] is not None]
         times[name + '_cold'] = max(r['ready'] for r in gpu) - min(r['launch'] for r in gpu) if gpu else 0.
     writes, active = [], []
-    for record in phase_b:
+    for record in (*phase_b, *phase_refine):
         pos = record['start']
         for row in record['result']:
             active.append((pos, row['write_start']))
@@ -395,7 +476,10 @@ def timing(phase_a, phase_b, times):
         active.append((pos, record['end']))
     times['clip_write_verify'] = union_seconds(writes)
     times['stage2_compute'] = union_seconds(active)
-    times['steady_compute'] = times['segment'] + times['scan_active'] + times['route'] + times['stage2_compute']
+    times['steady_compute'] = (
+        times['segment'] + times['scan_active'] + times['route']
+        + times['stage2_compute'] + times['verify_speaker']
+    )
 
 
 def provenance(out):
@@ -403,6 +487,7 @@ def provenance(out):
     checkpoints += [ROOT / 'weights/r2_audio' / name for name in (
         'flow_bsrnn.ckpt', 'last_best_checkpoint_m.pt', 'last_best_checkpoint_g.pt')]
     checkpoints += [ROOT / 'weights/lane2/valid.loss.ave_5best.pth', ROOT / 'weights/r3_osd/diarizen_s80/pytorch_model.bin',
+                    ROOT / 'weights/r3_osd/campplus/campplus_cn_common.bin',
                     MODELS / 'SenseVoiceSmall/model.pt', EXTRA / 'models/mispeech/ced-base/model.safetensors',
                     EXTRA / 'models/facebook/audiobox-aesthetics/checkpoint.pt']
     inputs = [f for vid in VIDEOS for f in (wav_path(vid), video_path(vid))] + [video_path('s1_xiaoyu', panorama=True)]
@@ -412,7 +497,9 @@ def provenance(out):
                 output=str(out), seed=SEED, physical_gpus=GPUS,
                 sha256={str(p): phase1.digest(p) for p in files},
                 config=dict(stride=scan.STRIDE, face_batch=scan.FACE_BATCH, visual_workers=scan.VISUAL_WORKERS,
+                            asd_overlap=True, asd_stabilize_crops=True, asd_halo_frames=scan.ASD_HALO_FRAMES,
                             ced_batch=scan.CED_BATCH, diarizen_batch=scan.DIAR_BATCH, gate=scan.GATE,
+                            backtrack_gate=scan.BACKTRACK_GATE,
                             context_samples=pool.CONTEXT, window_samples=pool.WINDOW, overlap_samples=pool.OVERLAP,
                             flow_steps=pool.FLOW_STEPS, batch=pool.BATCH, workers=pool.WORKERS,
                             speed=pool.SPEED, sample_rate=SR, fps=FPS))
@@ -430,8 +517,12 @@ def markdown(report):
               ('视觉含右侧双窗', 'visual'), ('音频并发', 'audio'), ('CED', 'ced'), ('SenseVoice', 'sense'),
               ('DiariZen', 'diarizen'), ('合并逐帧缓存', 'merge'), ('路由', 'route'),
               ('Stage 2 加载与预热', 'stage2_cold'), ('Stage 2 并发含写盘', 'stage2_active'),
-              *((k.split('_')[0], k) for k in KEEP), ('切片写盘回读并集', 'clip_write_verify'),
-              ('整轨拼接写盘回读', 'stitch'), ('全量质检', 'audit'), ('试听包', 'pack'), ('历史校验', 'history')]
+              *((k.split('_')[0], k) for k in KEEP)]
+    if 'refine_active' in t:
+        stages += [('Stage 2b 去噪重算ASD与回溯门控', 'refine_active'),
+                   ('Stage 2c CAM++ 声纹核验过滤', 'verify_speaker')]
+    stages += [('切片写盘回读并集', 'clip_write_verify'),
+               ('整轨拼接写盘回读', 'stitch'), ('全量质检', 'audit'), ('试听包', 'pack'), ('历史校验', 'history')]
     phase1.table(lines, ['阶段', '实测秒'], [(name, f'{t[key]:.3f}') for name, key in stages])
     lines += ['稳态按切片、预热后并发扫描、路由和去除独占写盘时间的并发去噪计，含输入解码与在线特征缓存。'
               '同一阶段并行项不可相加。全流程从入口启动计至校验和产物摘要完成，含模型加载及进程退出，不计报告自身序列化。', '',
@@ -470,6 +561,24 @@ def markdown(report):
                  [[key, q['count'], mode] + [f'{q[mode][m]:.5f}' for m in METRICS] +
                   [f"{q['ced_music_reduction']:.5f}" if mode == 'clean' else '—']
                   for key, q in report['quality'].items() for mode in ('raw', 'clean')])
+    if 'alerts' in report:
+        al = report['alerts']
+        lines += ['## 独立反作弊质检与异常告警', '',
+                  f"独立检查 {al['total_checked']} 段保留输出：触发告警 **{al['alerted_segments']} 段**，"
+                  f"句首丢字段数 **{al['onset_del_segments']}**，CAM++ 静音非主播语音岛 **{al['total_muted_islands']} 个**，"
+                  f"清洗后最低/中位主播声纹余弦相似度 `{al['min_post_speaker_sim']}` / `{al['median_post_speaker_sim']}`。", '']
+        if al['alert_counts']:
+            phase1.table(lines, ['告警类型', '段数'], sorted(al['alert_counts'].items()))
+        if al['worst_segments']:
+            phase1.table(
+                lines,
+                ['片段', '路由', '告警', '句首丢字', '最低声纹', '静音岛', 'CED音乐', 'clean转写'],
+                [[w['segment_id'], w['route'].split('_')[0], ','.join(w['alerts']),
+                  f"{w['onset_del_chars']} ({w['onset_del_text']})" if w['onset_del_chars'] else '0',
+                  '—' if w['post_min_sim'] is None else f"{w['post_min_sim']:.3f}",
+                  w['muted_islands'], f"{w['ced_music']:.3f}", (w['sv_clean_text'] or '')[:24]]
+                 for w in al['worst_segments']],
+            )
     lines += ['## 抽检与复现', '', ' · '.join(f"{k} {report['spots'].get(k, 0)} 段" for k in ROUTES), '',
               '试听索引为 `spotcheck_pack/manifest.jsonl`。视频为同步无声目标窗，配套原声与路由结果为无损 FLAC。'
               'R0 保存原始双声道门控结果，其他保留段为单声道，拼接时复制至双声道。各去噪段前后各取至多 0.5 秒上下文，裁回后门控。', '',
@@ -508,22 +617,93 @@ def run(out):
         jobs = pool.worker_groups(kept, cards)
         print(Counter(r['route'] for r in routed), weights, cards, flush=True)
         phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, [r for r in kept if r['route'] == R0])
-        completed = [entry for record in phase_b for entry in record['result']]
-        assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed)
-        write_rows(work / 'clean_checks.jsonl', completed)
+        completed_s2 = [entry for record in phase_b for entry in record['result']]
+        assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed_s2)
+
+        # Stage 2b: Re-score R1/R2/R3 segments with Light-ASD on denoised audio + backtrack gating.
+        r123 = [r for r in kept if r['route'] != R0]
+        phase_refine = []
+        refined_map = {}
+        if r123:
+            refine_gpus = GPUS[:min(2, len(r123))]
+            shards = [r123[i::len(refine_gpus)] for i in range(len(refine_gpus))]
+            refine_jobs = [('refine_asd', gpu, shard) for gpu, shard in zip(refine_gpus, shards, strict=True) if shard]
+            phase_refine, _, times['refine_wall'] = run_phase(stack, out, refine_jobs)
+            for rec in phase_refine:
+                for entry in rec['result']:
+                    refined_map[entry['segment_id']] = entry
+            assert set(refined_map) == {r['segment_id'] for r in r123}
+        else:
+            times['refine_wall'] = 0.
+
+        # Clean up any segment that became completely silent after denoised-ASD gating.
+        empty_after_refine = set()
+        for r in r123:
+            if not refined_map[r['segment_id']]['has_signal']:
+                pool.clean_path(out, r).unlink(missing_ok=True)
+                empty_after_refine.add(r['segment_id'])
+
+        # Stage 2c: CAM++ speaker verification filter on all segments with active signal.
+        verify_candidates = [r for r in kept if r['segment_id'] not in empty_after_refine]
+        phase1.save(work / 'verify_rows.json', verify_candidates)
+        resident['sense'].send('verify_speaker')
+        verify_rec = resident['sense'].receive('verify_speaker')
+        speaker_map = verify_rec['result']
+
+        # Build final_routed incorporating refined-ASD & CAM++ speaker-mismatch drops.
+        final_routed = []
+        for row in routed:
+            cid = row['segment_id']
+            updated = dict(row, stage0_route=row['route'], flags=list(row.get('flags') or []))
+            if cid in refined_map:
+                updated['asd_refine_fallback'] = refined_map[cid]['asd_refine_fallback']
+                updated['asd_backtrack_added_frames'] = refined_map[cid]['asd_gate_backtrack_added_frames']
+            if cid in empty_after_refine:
+                updated['route'] = SINGING
+                updated['keep_for_training'] = False
+                if 'refined_asd_empty' not in updated['flags']:
+                    updated['flags'].append('refined_asd_empty')
+            elif cid in speaker_map:
+                sp = speaker_map[cid]
+                updated['campp_muted_islands'] = sp['muted_islands']
+                updated['campp_muted_ratio'] = sp['muted_ratio']
+                updated['campp_post_min_sim'] = sp['post_min_sim']
+                if sp['all_muted']:
+                    updated['route'] = SINGING
+                    updated['keep_for_training'] = False
+                    if 'speaker_mismatch_dropped' not in updated['flags']:
+                        updated['flags'].append('speaker_mismatch_dropped')
+                elif sp['muted_islands'] > 0 and 'campp_partial_mute' not in updated['flags']:
+                    updated['flags'].append('campp_partial_mute')
+            final_routed.append(updated)
+        write_rows(out / 'final_routed.jsonl', final_routed)
+        final_kept = [r for r in final_routed if r['route'] in KEEP]
+        write_rows(work / 'clean_checks.jsonl', completed_s2)
+
         start = monotonic()
-        tracks = stitch(out, routed)
+        tracks = stitch(out, final_routed)
         times['stitch'] = monotonic() - start
         times['through_stitch'] = monotonic() - PROCESS_START
-        print(f"Stitched and reloaded all five tracks in {times['through_stitch']:.3f} s. Starting audit.", flush=True)
+        print(f"Stitched and reloaded all five tracks in {times['through_stitch']:.3f} s. Starting independent audit.", flush=True)
+
+        # Independent audit: run CED+Audiobox (GPU 0) and SenseVoice onset-truncation (GPU 1) in parallel!
         start = monotonic()
+        phase1.save(work / 'audit_rows.json', final_kept)
         resident['ced'].send('audit')
+        resident['sense'].send('audit_asr')
         audit_model = resident['ced'].receive('audit')
-        calibration, audit = scan.audit_frames(kept, out, audit_model['result'])
+        audit_asr_rec = resident['sense'].receive('audit_asr')
+        asr_map = audit_asr_rec['result']
+        calibration, audit = scan.audit_frames(final_kept, out, audit_model['result'])
+        for entry in audit:
+            cid = entry['segment_id']
+            entry['asr'] = asr_map[cid]
+            entry['speaker'] = speaker_map.get(cid, {})
+            entry['alerts'] = verify.evaluate_audit_alerts(entry)
         write_rows(out / 'quality_audit.jsonl', audit)
         times['audit'] = monotonic() - start
         start = monotonic()
-        spots = make_pack(out, routed)
+        spots = make_pack(out, final_routed, audit)
         times['pack'] = monotonic() - start
         start = monotonic()
         historical = history_rows()
@@ -535,21 +715,23 @@ def run(out):
         history = history_metrics(replay)
         times['history'] = monotonic() - start
     for vid, track in tracks.items():
-        subset = [r for r in routed if r['video_id'] == vid]
+        subset = [r for r in final_routed if r['video_id'] == vid]
         track.update(multi_face_frames=sum(r['multi_face_frames'] for r in subset),
                      multi_room_segments=sum(r['room_face_count'] >= 2 for r in subset))
-    timing(phase_a, phase_b, times)
+    timing(phase_a, phase_b, times, phase_refine=phase_refine, verify_rec=verify_rec)
     steady = times['steady_compute']
-    cold = times['scan_cold'] + times['stage2_cold']
+    cold = times['scan_cold'] + times['stage2_cold'] + times['refine_cold']
     projections = {f'{hours} h': dict(steady=steady * hours * 3600 / duration,
                                       through_stitch=cold + (times['through_stitch'] - cold) * hours * 3600 / duration)
                    for hours in (1, 10)}
     workers = [{k: v for k, v in record.items() if k != 'result'}
-               for record in [*phase_a, *phase_b, audit_model, history_model]]
-    report = dict(provenance(out), duration_sec=duration, segments=len(rows), kept=len(kept), workers=workers,
-                  training=sum(r['keep_for_training'] for r in kept), routes=distribution(routed), tracks=tracks,
-                  card_seconds=weights, cards=cards, quality=summarize_audit(audit), calibration=calibration,
-                  history=history, projections=projections, spots=spots, seconds=times,
+               for record in [*phase_a, *phase_b, *phase_refine, verify_rec, audit_model, audit_asr_rec, history_model]]
+    alerts = summarize_alerts(audit)
+    report = dict(provenance(out), duration_sec=duration, segments=len(rows), kept=len(final_kept), workers=workers,
+                  training=sum(r['keep_for_training'] for r in final_kept), routes=distribution(final_routed),
+                  stage0_routes=distribution(routed), tracks=tracks,
+                  card_seconds=weights, cards=cards, quality=summarize_audit(audit), alerts=alerts,
+                  calibration=calibration, history=history, projections=projections, spots=spots, seconds=times,
                   completed_utc=datetime.now(timezone.utc).isoformat())
     times['end_to_end'] = monotonic() - PROCESS_START
     phase1.save(out / 'pipeline_report.json', report)

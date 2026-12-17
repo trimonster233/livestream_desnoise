@@ -1,0 +1,185 @@
+"""Unit tests for Fixes A-F (exposure stabilization, backtrack gating, router, CAM++ verify, independent audit)."""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from src.denoise.asd_gate import (
+    apply_asd_soft_gate,
+    backtrack_speech_boundaries,
+    frame_rms_db,
+    stabilize_crops,
+)
+from src.pipeline.router import R0, R1, SINGING, route_segment
+from src.pipeline.speaker_verify import (
+    build_speaker_anchor,
+    compute_boundary_truncation,
+    detect_voiced_islands,
+    evaluate_audit_alerts,
+    mute_rejected_islands,
+    should_reject_island,
+)
+
+SR = 48_000
+FPS = 25
+FRAME = SR // FPS
+
+
+def test_stabilize_crops_flattens_rgb_strobe_and_preserves_steady():
+    rng = np.random.default_rng(0)
+    base = np.clip(120 + rng.normal(0, 20, size=(1, 112, 112)), 20, 220)
+    steady = np.repeat(base, 20, axis=0).astype(np.uint8)
+    out_steady = stabilize_crops(steady)
+    assert out_steady.shape == steady.shape and out_steady.dtype == np.uint8
+    assert np.abs(out_steady.astype(np.float32) - steady.astype(np.float32)).mean() < 1.0
+
+    # Inject disco strobe (+/- 45 gray swing every 2 frames).
+    offsets = np.array([45 if (i // 2) % 2 == 0 else -45 for i in range(20)], dtype=np.float32)[:, None, None]
+    strobed = np.clip(base + offsets, 0, 255).astype(np.uint8)
+    raw_mean_std = float(strobed.mean(axis=(1, 2)).std())
+    fixed = stabilize_crops(strobed)
+    fixed_mean_std = float(fixed.mean(axis=(1, 2)).std())
+    assert raw_mean_std > 35.0 and fixed_mean_std < 1.5
+
+
+def test_backtrack_recovers_onset_and_respects_silence_and_closed_mouth_guard():
+    n = 100
+    visible = np.ones(n, dtype=bool)
+    scores = np.full(n, -2.2, dtype=np.float64)
+    # Valid seed at frames 50..70, subtle onset at frames 32..49 (score -0.8 > -1.5).
+    scores[50:70] = 2.0
+    scores[32:50] = -0.8
+
+    # Construct denoised audio: silence 0..31, speech 32..70 with a 1-frame plosive dip at frame 40.
+    audio = np.zeros(n * FRAME, dtype=np.float32)
+    t = np.arange(n * FRAME, dtype=np.float32) / SR
+    tone = (0.04 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)  # ~ -31 dBFS
+    audio[32 * FRAME:70 * FRAME] = tone[32 * FRAME:70 * FRAME]
+    audio[40 * FRAME:41 * FRAME] = 0.0  # 1-frame (40 ms) stop closure dip
+
+    # Without backtracking (default): collar=6 opens at frame 44, chopping 32..43.
+    gated_no_bt, info_no_bt = apply_asd_soft_gate(audio, SR, visible, scores, collar_frames=6, fade_ms=0.0)
+    assert info_no_bt["asd_gate_backtrack_added_frames"] == 0
+    assert not gated_no_bt[32 * FRAME:44 * FRAME].any()
+
+    # With backtracking: recovers 32..43 (plus 2-frame attack cushion -> opens at 30) and stops before 0..29 silence.
+    gated_bt, info_bt = apply_asd_soft_gate(
+        audio, SR, visible, scores, collar_frames=6, fade_ms=0.0, backtrack_max_frames=30
+    )
+    assert info_bt["asd_gate_backtrack_added_frames"] == 14  # frames 30..43
+    assert gated_bt[32 * FRAME:40 * FRAME].any()
+    assert not gated_bt[:30 * FRAME].any()
+
+    # Now add loud singing at frames 20..31 while mouth is firmly closed (score = -2.2 <= -1.5 guard):
+    audio[20 * FRAME:32 * FRAME] = tone[20 * FRAME:32 * FRAME]
+    gated_guard, _ = apply_asd_soft_gate(
+        audio, SR, visible, scores, collar_frames=6, fade_ms=0.0, backtrack_max_frames=30
+    )
+    # Score guard stops backtracking at frame 32 (plus 2-frame cushion -> 30), never leaking frames 20..29!
+    assert not gated_guard[:30 * FRAME].any()
+
+
+def test_router_fix_f_drops_live_0039_without_dropping_real_speech():
+    base = dict(
+        segment_id="case", valid_seed_ratio=0.08, ced_speech=0.131, ced_music=0.134,
+        ced_singing=0.008, sv_has_bgm=True, room_face_count=1, face_present_ratio=1.0,
+        visual_overlap_ratio=0.0, diarizen_overlap_ratio=0.0, diarizen_est_speakers=0,
+    )
+    # live_0039 profile -> dropped as SINGING
+    r_drop = route_segment(base)
+    assert r_drop["route"] == SINGING and not r_drop["keep_for_training"]
+
+    # live_0047 profile (diarizen_est_speakers=2) -> kept as R1
+    r_keep = route_segment(dict(base, ced_speech=0.177, ced_music=0.148, diarizen_est_speakers=2))
+    assert r_keep["route"] == R1 and r_keep["keep_for_training"]
+
+    # Clean speech with no BGM and low music -> R0 even if diar_spk=0
+    r_clean = route_segment(dict(base, ced_speech=0.17, ced_music=0.04, sv_has_bgm=False, diarizen_est_speakers=0))
+    assert r_clean["route"] == R0
+
+    with pytest.raises(ValueError, match="diarizen_est_speakers"):
+        route_segment(dict(base, diarizen_est_speakers=-1))
+
+
+def test_speaker_verify_anchor_rejection_and_muting():
+    # Anchor built from 4 coherent vectors + 1 outlier singer vector.
+    rng = np.random.default_rng(7)
+    anchor_dir = np.ones(192, dtype=np.float32)
+    anchor_dir /= np.linalg.norm(anchor_dir)
+    singer_dir = np.zeros(192, dtype=np.float32)
+    singer_dir[0] = 1.0
+
+    embs = np.stack([
+        anchor_dir + 0.01 * rng.normal(size=192),
+        anchor_dir + 0.01 * rng.normal(size=192),
+        anchor_dir + 0.01 * rng.normal(size=192),
+        anchor_dir + 0.01 * rng.normal(size=192),
+        singer_dir,
+    ]).astype(np.float32)
+    meta = [dict(dur_sec=2.0, peak_db=-25.0, med_db=-35.0, ced_speech=0.7) for _ in range(5)]
+    anchor, ref_db = build_speaker_anchor(embs, meta)
+    assert float(anchor @ anchor_dir) > 0.98 and ref_db == pytest.approx(-35.0)
+
+    # Calibrated rejection cases (exact s3_xinyi_0037 & live_0039 measurements)
+    assert should_reject_island(0.76, 0.300, -57.6, -67.6, -42.5)[0] is True
+    assert should_reject_island(1.56, 0.168, -45.5, -53.1, -42.5)[0] is True
+    assert should_reject_island(2.04, 0.381, -50.0, -58.8, -45.0)[0] is True
+    assert should_reject_island(0.32, 0.185, -54.5, -55.7, -45.0)[0] is True
+    # Genuine streamer islands must be preserved
+    assert should_reject_island(1.96, 0.637, -26.2, -48.5, -42.5)[0] is False
+    assert should_reject_island(1.80, 0.673, -31.4, -44.0, -42.5)[0] is False
+    assert should_reject_island(2.64, 0.749, -33.3, -45.1, -45.0)[0] is False
+    assert should_reject_island(3.44, 0.389, -24.6, -32.8, -45.0)[0] is False
+    # Short sniff/cough near normal loudness is NOT rejected
+    assert should_reject_island(0.24, 0.170, -40.0, -45.4, -42.5)[0] is False
+
+    # Verify island detection + selective muting preserves kept burst and zeroes rejected burst
+    n_frames = 100
+    audio = np.zeros(n_frames * FRAME, dtype=np.float32)
+    t = np.arange(n_frames * FRAME, dtype=np.float32) / SR
+    tone = (0.05 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
+    audio[10 * FRAME:30 * FRAME] = tone[10 * FRAME:30 * FRAME]  # rejected burst
+    audio[60 * FRAME:85 * FRAME] = tone[60 * FRAME:85 * FRAME]  # kept burst
+    islands = detect_voiced_islands(audio, SR, thr_db=-60.0)
+    assert len(islands) == 2
+    muted = mute_rejected_islands(audio, SR, islands, [True, False], fade_ms=0.0)
+    assert not muted[10 * FRAME:30 * FRAME].any()
+    np.testing.assert_allclose(muted[60 * FRAME:85 * FRAME], audio[60 * FRAME:85 * FRAME], atol=1e-6)
+
+    # All rejected -> exact zeros
+    all_zero = mute_rejected_islands(audio, SR, islands, [True, True], fade_ms=40.0)
+    assert not all_zero.any()
+
+
+def test_independent_asr_truncation_and_audit_alerts():
+    # live_0024 missing '尊'
+    d24 = compute_boundary_truncation("尊嘟吗？那老师你给我点个关注吧", "嘟吗，那老师你给我点个关注吧")
+    assert d24["onset_del_chars"] == 1 and d24["onset_del_text"] == "尊"
+
+    # live_0032 missing '到底是谁说'
+    d32 = compute_boundary_truncation("到底是谁说的七点钟开播流量会好", "的七点钟开播流量会好")
+    assert d32["onset_del_chars"] == 5 and d32["onset_del_text"] == "到底是谁说"
+
+    # Clean exact match (only punctuation differs)
+    d_ok = compute_boundary_truncation("尊嘟吗？那老师你给我点个关注吧！", "尊嘟吗那老师你给我点个关注吧")
+    assert d_ok["onset_del_chars"] == 0 and d_ok["del_chars"] == 0
+
+    alerts_bad = evaluate_audit_alerts(dict(
+        asr=d24,
+        speaker=dict(post_min_sim=0.28),
+        clean=dict(ced_music=0.18, ced_singing=0.02, cal_lip_drop=0.20),
+    ))
+    assert set(alerts_bad) == {
+        "onset_truncation", "low_speaker_sim", "high_music_residual", "high_singing_residual", "high_lip_drop"
+    }
+
+    alerts_good = evaluate_audit_alerts(dict(
+        asr=d_ok,
+        speaker=dict(post_min_sim=0.73),
+        clean=dict(ced_music=0.02, ced_singing=0.001, cal_lip_drop=0.02),
+    ))
+    assert alerts_good == []

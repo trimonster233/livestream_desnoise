@@ -10,6 +10,157 @@ DEFAULT_COLLAR_FRAMES = 6       # +/- 240 ms at 25 fps
 DEFAULT_MIN_SEED_FRAMES = 5
 DEFAULT_FADE_MS = 80.0
 DEFAULT_FLOOR_DB = None
+DEFAULT_BACKTRACK_MAX_FRAMES = 0
+DEFAULT_BACKTRACK_FLOOR_DB = -50.0
+DEFAULT_BACKTRACK_DROP_DB = 18.0
+DEFAULT_BACKTRACK_SCORE_GUARD = -1.5
+DEFAULT_BACKTRACK_MARGIN_FRAMES = 2
+
+
+def stabilize_crops(crops: np.ndarray) -> np.ndarray:
+    """Per-frame luminance/contrast stabilization to suppress disco/RGB lighting strobe.
+
+    Matches every frame's mean and std to the sequence median. Steady-lit videos remain
+    nearly unchanged, while violent RGB strobe swings are flattened before Light-ASD.
+    """
+    assert crops.ndim == 3 and crops.dtype == np.uint8 and crops.shape[0] > 0, (crops.shape, crops.dtype)
+    arr = crops.astype(np.float32)
+    means = arr.mean(axis=(1, 2), keepdims=True)
+    stds = arr.std(axis=(1, 2), keepdims=True)
+    ref_mean = float(np.median(means))
+    ref_std = max(float(np.median(stds)), 1.0)
+    out = (arr - means) * (ref_std / np.maximum(stds, 1.0)) + ref_mean
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def frame_rms_db(audio: np.ndarray, sr: int, fps: int = DEFAULT_FPS) -> np.ndarray:
+    """Compute per-frame RMS in dBFS (clamped at -96 dBFS) aligned to the video frame clock."""
+    assert sr > 0 and fps > 0 and sr % fps == 0, (sr, fps)
+    assert audio.ndim in (1, 2) and audio.shape[0] > 0 and np.isfinite(audio).all(), audio.shape
+    step = sr // fps
+    power = (
+        np.mean(np.square(audio, dtype=np.float64), axis=1)
+        if audio.ndim == 2
+        else np.square(audio, dtype=np.float64)
+    )
+    starts = np.arange(0, len(power), step)
+    avg = np.add.reduceat(power, starts) / np.minimum(step, len(power) - starts)
+    rms = np.sqrt(np.maximum(avg, 0.0))
+    db = np.where(rms <= 1e-5, -96.0, 20.0 * np.log10(np.maximum(rms, 1e-5)))
+    return db.astype(np.float32)
+
+
+def backtrack_speech_boundaries(
+    keep_frames: np.ndarray,
+    visible: np.ndarray,
+    scores: np.ndarray,
+    valid_seed: np.ndarray,
+    frame_db: np.ndarray,
+    *,
+    max_left_frames: int = 30,
+    max_right_frames: int | None = None,
+    floor_db: float = DEFAULT_BACKTRACK_FLOOR_DB,
+    drop_db: float = DEFAULT_BACKTRACK_DROP_DB,
+    score_guard: float = DEFAULT_BACKTRACK_SCORE_GUARD,
+    margin_frames: int = DEFAULT_BACKTRACK_MARGIN_FRAMES,
+) -> tuple[np.ndarray, int]:
+    """Extend gate boundaries along continuous voiced denoised speech without crossing silence.
+
+    Recovers utterance onsets/offsets clipped by visual onset lag while refusing to cross
+    >=80 ms silence valleys or hard closed-mouth frames (`visible & (scores <= score_guard)`).
+    """
+    n = keep_frames.size
+    assert visible.shape == scores.shape == valid_seed.shape == frame_db.shape == (n,), (
+        keep_frames.shape, visible.shape, scores.shape, valid_seed.shape, frame_db.shape
+    )
+    assert max_left_frames >= 0 and margin_frames >= 0
+    if max_right_frames is None:
+        max_right_frames = max_left_frames // 2
+    assert max_right_frames >= 0
+    if not valid_seed.any() or not keep_frames.any() or (max_left_frames == 0 and max_right_frames == 0):
+        return keep_frames.copy(), 0
+
+    active_db = float(np.median(frame_db[valid_seed]))
+    speech_thr = max(float(floor_db), active_db - float(drop_db))
+    allowed_visual = (~visible) | (scores > score_guard)
+    voiced = frame_db > speech_thr
+
+    extended = keep_frames.copy()
+    for start, end in _true_runs(keep_frames):
+        # Walk left across continuous voiced frames (bridging at most a 1-frame stop closure).
+        if max_left_frames > 0 and start > 0:
+            t = start - 1
+            limit = max(0, start - max_left_frames)
+            recovered_left = start
+            while t >= limit:
+                if not allowed_visual[t]:
+                    break
+                if voiced[t]:
+                    recovered_left = t
+                    t -= 1
+                elif t - 1 >= limit and allowed_visual[t - 1] and voiced[t - 1]:
+                    recovered_left = t - 1
+                    t -= 2
+                else:
+                    break
+            if recovered_left < start:
+                pad_lo = max(0, recovered_left - margin_frames)
+                extended[pad_lo:start] = True
+
+        # Walk right across continuous trailing speech.
+        if max_right_frames > 0 and end < n:
+            t = end
+            limit = min(n, end + max_right_frames)
+            recovered_right = end
+            while t < limit:
+                if not allowed_visual[t]:
+                    break
+                if voiced[t]:
+                    recovered_right = t + 1
+                    t += 1
+                elif t + 1 < limit and allowed_visual[t + 1] and voiced[t + 1]:
+                    recovered_right = t + 2
+                    t += 2
+                else:
+                    break
+            if recovered_right > end:
+                pad_hi = min(n, recovered_right + margin_frames)
+                extended[end:pad_hi] = True
+
+    added = int(extended.sum() - keep_frames.sum())
+    return extended, added
+
+
+def smooth_mask_gain(
+    keep_frames: np.ndarray,
+    n_samples: int,
+    sr: int,
+    *,
+    fps: int = DEFAULT_FPS,
+    fade_ms: float = DEFAULT_FADE_MS,
+    floor_db: float | None = DEFAULT_FLOOR_DB,
+) -> np.ndarray:
+    """Convert a boolean frame mask into a raised-cosine smoothed sample gain envelope."""
+    assert sr > 0 and fps > 0 and sr % fps == 0, (sr, fps)
+    assert floor_db is None or (np.isfinite(floor_db) and floor_db <= 0.0), floor_db
+    step = sr // fps
+    expected_frames = math.ceil(n_samples / step)
+    assert keep_frames.ndim == 1 and keep_frames.dtype == np.bool_ and len(keep_frames) == expected_frames, (
+        keep_frames.shape, keep_frames.dtype, expected_frames
+    )
+    sample_mask = np.repeat(keep_frames.astype(np.float32), step)[:n_samples]
+    fade_samples = max(1, round(sr * fade_ms / 1000.0))
+    if fade_samples % 2 == 0:
+        fade_samples += 1
+    if fade_samples > 1:
+        win = np.hanning(fade_samples + 2)[1:-1].astype(np.float32)
+        win /= win.sum()
+        offset = fade_samples // 2
+        smooth = np.convolve(sample_mask, win, mode="full")[offset:offset + n_samples].clip(0.0, 1.0)
+    else:
+        smooth = sample_mask
+    floor_gain = 0.0 if floor_db is None else float(10.0 ** (floor_db / 20.0))
+    return (floor_gain + (1.0 - floor_gain) * smooth).astype(np.float32)
 
 
 def _true_runs(mask: np.ndarray) -> np.ndarray:
@@ -84,6 +235,11 @@ def apply_asd_soft_gate(
     min_seed_frames: int = DEFAULT_MIN_SEED_FRAMES,
     fade_ms: float = DEFAULT_FADE_MS,
     floor_db: float | None = DEFAULT_FLOOR_DB,
+    backtrack_max_frames: int = DEFAULT_BACKTRACK_MAX_FRAMES,
+    backtrack_floor_db: float = DEFAULT_BACKTRACK_FLOOR_DB,
+    backtrack_drop_db: float = DEFAULT_BACKTRACK_DROP_DB,
+    backtrack_score_guard: float = DEFAULT_BACKTRACK_SCORE_GUARD,
+    backtrack_margin_frames: int = DEFAULT_BACKTRACK_MARGIN_FRAMES,
 ) -> tuple[np.ndarray, dict]:
     """Apply a raised-cosine gate to mono/stereo audio, muting closed regions by default."""
     assert sr > 0 and fps > 0 and sr % fps == 0, (sr, fps)
@@ -97,21 +253,19 @@ def apply_asd_soft_gate(
     keep_frames, seed, valid_seed = _frame_masks(
         visible, scores, high_score, low_score, collar_frames, min_seed_frames
     )
-    sample_mask = np.repeat(keep_frames.astype(np.float32), step)[:n_samples]
+    backtrack_added = 0
+    if backtrack_max_frames > 0 and valid_seed.any() and keep_frames.any():
+        db = frame_rms_db(audio, sr, fps)
+        keep_frames, backtrack_added = backtrack_speech_boundaries(
+            keep_frames, visible, scores, valid_seed, db,
+            max_left_frames=backtrack_max_frames,
+            floor_db=backtrack_floor_db,
+            drop_db=backtrack_drop_db,
+            score_guard=backtrack_score_guard,
+            margin_frames=backtrack_margin_frames,
+        )
 
-    fade_samples = max(1, round(sr * fade_ms / 1000.0))
-    if fade_samples % 2 == 0:
-        fade_samples += 1
-    if fade_samples > 1:
-        win = np.hanning(fade_samples + 2)[1:-1].astype(np.float32)
-        win /= win.sum()
-        offset = fade_samples // 2
-        smooth = np.convolve(sample_mask, win, mode="full")[offset:offset + n_samples].clip(0.0, 1.0)
-    else:
-        smooth = sample_mask
-
-    floor_gain = 0.0 if floor_db is None else float(10.0 ** (floor_db / 20.0))
-    gain = (floor_gain + (1.0 - floor_gain) * smooth).astype(np.float32)
+    gain = smooth_mask_gain(keep_frames, n_samples, sr, fps=fps, fade_ms=fade_ms, floor_db=floor_db)
     gated = audio * gain[:, None] if audio.ndim == 2 else audio * gain
     assert gated.shape == audio.shape and np.isfinite(gated).all()
 
@@ -124,6 +278,8 @@ def apply_asd_soft_gate(
         "asd_gate_min_seed_frames": min_seed_frames,
         "asd_gate_fade_ms": fade_ms,
         "asd_gate_floor_db": floor_db,
+        "asd_gate_backtrack_max_frames": backtrack_max_frames,
+        "asd_gate_backtrack_added_frames": backtrack_added,
         "lip_active_ratio": round(float(seed.mean()), 6),
         "valid_seed_frame_count": valid_seed_frame_count,
         "valid_seed_ratio": round(valid_seed_ratio, 6),

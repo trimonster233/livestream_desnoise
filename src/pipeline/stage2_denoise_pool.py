@@ -15,7 +15,7 @@ from src.denoise.runners.clearervoice_runner import overlap_add
 from src.denoise.runners.urgent26_runner import OVERLAP_SEC, FLOW_STEPS
 from .router import R0, R1, R2, R3
 from .segmenter import FRAME, SR, read_span, wav_path
-from .stage0_scan import BLOCK_FRAMES, GATE, frame_slice, load_cache
+from .stage0_scan import BACKTRACK_GATE, BLOCK_FRAMES, GATE, frame_slice, load_cache
 
 SPEED = {R1: 14.16, R2: 2.35, R3: 1.5}
 WORKERS = {R1: 4, R2: 3, R3: 1}
@@ -74,6 +74,10 @@ def worker_groups(rows, cards):
 
 def clean_path(out, row):
     return out / 'clean_segments' / row['video_id'] / (row['segment_id'] + '.wav')
+
+
+def ungated_path(out, row):
+    return out / 'work' / 'ungated' / row['video_id'] / (row['segment_id'] + '.wav')
 
 
 def load_cascade():
@@ -161,7 +165,7 @@ def save_gated(out, row, audio, cache):
     span = frame_slice(row)
     length = row['end_sample'] - row['start_sample']
     assert audio.dtype == np.float32 and len(audio) == length and np.isfinite(audio).all(), (cid, audio.shape)
-    gated, info = apply_asd_soft_gate(audio, SR, cache['visible'][span], cache['scores'][span], **GATE)
+    gated, info = apply_asd_soft_gate(audio, SR, cache['visible'][span], cache['scores'][span], **BACKTRACK_GATE)
     assert info['valid_seed_frame_count'] == row['valid_seed_frame_count'], (cid, info)
     assert validate_waveform(gated, SR, length / SR) == 0., (cid, gated.shape)
     path = clean_path(out, row)
@@ -175,6 +179,20 @@ def save_gated(out, row, audio, cache):
                 write_start=start, write_end=monotonic(), **info)
 
 
+def save_ungated(out, row, audio):
+    cid = row['segment_id']
+    ctx_lo, ctx_hi = context_bounds(row)
+    expected = ctx_hi - ctx_lo
+    assert audio.dtype == np.float32 and audio.shape == (expected,) and np.isfinite(audio).all(), (cid, audio.shape)
+    path = ungated_path(out, row)
+    start = monotonic()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path, audio, SR, subtype='FLOAT')
+    assert sf.info(path).frames == expected and sf.info(path).samplerate == SR, path
+    return dict(segment_id=cid, duration_diff_ms=0., samples=row['end_sample'] - row['start_sample'],
+                ctx_samples=expected, channels=1, write_start=start, write_end=monotonic())
+
+
 def denoise(kind, models, rows, out):
     cache, results = {}, []
     if kind == R0:
@@ -184,13 +202,12 @@ def denoise(kind, models, rows, out):
         waves = batch_enhance(infer, rows)
     for row, (audio, seeds) in zip(rows, waves, strict=True):
         vid = row['video_id']
-        if vid not in cache:
-            cache[vid] = load_cache(out, vid)
+        if kind == R0:
+            if vid not in cache:
+                cache[vid] = load_cache(out, vid)
+            results.append(dict(save_gated(out, row, audio, cache[vid]), chunk_seeds=seeds))
+            continue
         if kind == R3:
             audio = separate(cascade, audio, row, out / 'work')
-        if kind != R0:
-            start, end = context_bounds(row)
-            assert audio.shape == (end - start,), (row['segment_id'], audio.shape)
-            audio = audio[row['start_sample'] - start:row['end_sample'] - start]
-        results.append(dict(save_gated(out, row, audio, cache[vid]), chunk_seeds=seeds))
+        results.append(dict(save_ungated(out, row, audio), chunk_seeds=seeds))
     return results

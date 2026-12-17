@@ -121,8 +121,23 @@ def build_spotcheck_page(run_dir: Path) -> Path:
                 chip(f"闭嘴漏音(校准) {num(qc['cal_non_lip_leak'], 3)}", "pass" if qc["cal_non_lip_leak"] < 0.05 else "filter"),
                 chip(f"唇动误删(校准) {num(qc['cal_lip_drop'], 3)}"),
             ]
+            asr_q = q.get("asr") or {}
+            spk_q = q.get("speaker") or {}
+            if asr_q:
+                od = asr_q.get("onset_del_chars", 0)
+                cln_chips.append(chip(
+                    f"句首丢字 {od} ({asr_q.get('onset_del_text', '')})" if od else "句首丢字 0",
+                    "filter" if od else "pass",
+                ))
+            if spk_q and spk_q.get("post_min_sim") is not None:
+                sim = spk_q["post_min_sim"]
+                cln_chips.append(chip(f"CAM++声纹 {num(sim, 3)}", "pass" if sim >= 0.35 else "filter"))
+            if spk_q and spk_q.get("muted_islands"):
+                cln_chips.append(chip(f"CAM++静音非主播岛 {spk_q['muted_islands']}", "pass"))
+            for al in (q.get("alerts") or []):
+                cln_chips.append(chip(f"告警:{al}", "filter"))
         else:
-            cln_chips.append(chip("已被前置路由拦截 · 整轨归零静音（0 算力去噪）", "filter"))
+            cln_chips.append(chip("已被路由/声纹拦截 · 整轨归零静音", "filter"))
 
         raw_chips.append('<span class="chip gain"></span>')
         cln_chips.append('<span class="chip gain"></span>')
@@ -130,6 +145,9 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         vid_src = h(quote(s["video"], safe="/"))
         raw_src = h(quote(s["raw"], safe="/"))
         cln_src = h(quote(s["routed_clean"], safe="/"))
+        clean_text_html = ""
+        if q and q.get("asr"):
+            clean_text_html = f'<p class="raw-text"><span>清洗后 SenseVoice</span> {h(q["asr"].get("sv_clean_text") or "（空）")}</p>'
 
         cards_html.append(f"""
         <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}">
@@ -140,7 +158,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
                 <button class="reset" type="button">↺ 重置到 0s</button>
               </div>
               <div class="meta"><b>{num(s['start_sec'])} – {num(s['end_sec'])} s</b> <span>{num(s['duration_sec'])} 秒</span> {head_chips}</div>
-              <p class="raw-text"><span>SenseVoice 粗转写</span> {h(s.get('sv_text') or '（空）')}</p>
+              <p class="raw-text"><span>原始 SenseVoice</span> {h(s.get('sv_text') or '（空）')}</p>
+              {clean_text_html}
             </div>
             <video muted playsinline preload="metadata" controls src="{vid_src}" aria-label="{sid} 同步口型视频"></video>
           </header>
@@ -163,7 +182,16 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         </article>""")
 
     sec = report["seconds"]
+    total_dur = float(report.get("duration_sec", 1893.312))
+    steady_x = total_dur / max(1e-6, float(sec["steady_compute"]))
+    cold_x = total_dur / max(1e-6, float(sec["through_stitch"]))
+    total_segs = int(report.get("segments", 165))
+    kept_segs = int(report.get("kept", 0))
+    dropped_segs = total_segs - kept_segs
+    drop_pct = 100.0 * dropped_segs / max(1, total_segs)
     qall = report["quality"]["all"]
+    al_sum = report.get("alerts") or {}
+    al_chip = f'<b class="rec">独立告警 {al_sum["alerted_segments"]}/{al_sum["total_checked"]} 段</b>' if al_sum else ""
     payload = json.dumps({
         "segments": [{"segment_id": s["segment_id"], "route": s["route"],
                       "raw_gain_db": s["raw_gain_db"], "clean_gain_db": s["clean_gain_db"]} for s in segments]
@@ -173,18 +201,19 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>5 视频四卡分流清洗效果抽检工作台</title><style>{CSS}</style></head><body><main>
 <header class="mast"><div class="crumb"><i class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></i>
-  四卡高并发分流清洗 <span>/</span> 5 完整视频（31.56 分钟）抽检</div>
+  四卡高并发分流清洗 <span>/</span> 5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检</div>
   <div class="stats">
-    <b class="rec">稳态 {num(sec['steady_compute'], 1)}s (20.7× 实时)</b>
-    <b class="rec">含冷启动 {num(sec['through_stitch'], 1)}s (14.6× 实时)</b>
+    <b class="rec">稳态 {num(sec['steady_compute'], 1)}s ({num(steady_x, 1)}× 实时)</b>
+    <b class="rec">含冷启动 {num(sec['through_stitch'], 1)}s ({num(cold_x, 1)}× 实时)</b>
     <b class="rec">漏音 {num(qall['raw']['cal_non_lip_leak']*100, 1)}% → {num(qall['clean']['cal_non_lip_leak']*100, 1)}%</b>
     <b class="rec">CED音乐 {num(qall['raw']['ced_music'], 3)} → {num(qall['clean']['ced_music'], 3)}</b>
+    {al_chip}
   </div>
 </header>
 <section class="overview">
   <div>
     <h1>分流清洗效果 · 音画同步抽检</h1>
-    <p class="totals">5 条完整直播（165 段 / 31.56 分钟）→ 4 卡自动分流保留 <b>69 段</b>、前置丢弃 <b>96 段 (57.7%)</b>；下方精选 <b>{len(segments)} 段</b> 覆盖全部 6 类路由（<code>R0/R1/R2/R3/DROP</code>）。</p>
+    <p class="totals">5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ 4 卡自动分流保留 <b>{kept_segs} 段</b>、丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含 4 条回归案例与全部 6 类路由）。</p>
     <p class="hint">点击任意音频的 <b>▶ 同刻切听</b> 或按键盘 <kbd>1</kbd>（Raw）/ <kbd>2</kbd>（清洗后）可在同一毫秒无缝切换，右侧视频自动同步口型。</p>
   </div>
   <div class="jump"><table><caption>按路由跳转</caption><thead><tr><th>路由</th><th>片段</th><th>数</th></tr></thead><tbody>{''.join(jumps)}</tbody></table></div>

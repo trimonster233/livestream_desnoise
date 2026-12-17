@@ -1,0 +1,430 @@
+"""CAM++ speaker verification filter (Fix E) and independent SenseVoice+CAM++ audit gate."""
+from difflib import SequenceMatcher
+import math
+import re
+from time import monotonic
+
+import numpy as np
+import soundfile as sf
+
+from src.denoise.asd_gate import frame_rms_db, smooth_mask_gain
+from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
+from .segmenter import FPS, FRAME, SR, read_span, wav_path
+
+ANCHOR_THR_DB = -58.0
+ISLAND_MIN_THR_DB = -72.0
+ISLAND_GAP_FRAMES = 6
+ISLAND_MIN_FRAMES = 6
+ISLAND_FADE_MS = 40.0
+MIN_CAMP_SAMPLES = int(0.4 * EVAL_16K_SR)
+CAMP_BATCH = 32
+
+# Calibrated 3-branch island rejection thresholds (measured across all 5 livestream videos).
+REJECT_SIM_STRONG = 0.34
+REJECT_DUR_STRONG = 0.52
+REJECT_SIM_QUIET = 0.40
+REJECT_DUR_QUIET = 0.40
+REJECT_QUIET_DROP_DB = 10.0
+REJECT_SIM_BLIP = 0.25
+REJECT_DUR_BLIP = 0.24
+REJECT_BLIP_PEAK_DROP_DB = 8.0
+
+ONSET_WINDOW_PRE_SEC = 0.80
+ONSET_WINDOW_POST_SEC = 0.40
+
+ALERT_SPEAKER_SIM = 0.35
+ALERT_MUSIC_RESIDUAL = 0.15
+ALERT_SINGING_RESIDUAL = 0.015
+ALERT_LIP_DROP = 0.15
+
+
+def detect_voiced_islands(
+    audio: np.ndarray,
+    sr: int = SR,
+    *,
+    fps: int = FPS,
+    thr_db: float = ANCHOR_THR_DB,
+    gap_frames: int = ISLAND_GAP_FRAMES,
+    min_frames: int = ISLAND_MIN_FRAMES,
+) -> list[dict]:
+    """Segment active voiced bursts on the video frame clock, merging short pauses."""
+    db = frame_rms_db(audio, sr, fps)
+    active = db > thr_db
+    edges = np.flatnonzero(np.diff(active, prepend=False, append=False)).reshape(-1, 2)
+    merged = []
+    for start, end in edges:
+        if merged and int(start) - merged[-1][1] <= gap_frames:
+            merged[-1] = (merged[-1][0], int(end))
+        else:
+            merged.append((int(start), int(end)))
+    islands = []
+    for start, end in merged:
+        if end - start >= min_frames:
+            sl = db[start:end]
+            islands.append(dict(
+                start_frame=start,
+                end_frame=end,
+                start_sec=start / fps,
+                end_sec=end / fps,
+                dur_sec=(end - start) / fps,
+                peak_db=float(sl.max()),
+                med_db=float(np.median(sl)),
+            ))
+    return islands
+
+
+def build_speaker_anchor(embeddings: np.ndarray, meta: list[dict]) -> tuple[np.ndarray | None, float]:
+    """Build a robust streamer anchor unit vector (medoid + trimmed duration-weighted mean)."""
+    assert len(embeddings) == len(meta), (len(embeddings), len(meta))
+    if len(embeddings) == 0:
+        return None, -40.0
+    assert embeddings.ndim == 2 and np.isfinite(embeddings).all(), embeddings.shape
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    unit = embeddings.astype(np.float64) / np.maximum(norms, 1e-8)
+
+    cand = [
+        i for i, m in enumerate(meta)
+        if m['dur_sec'] >= 1.0 and m['peak_db'] > -40.0 and m.get('ced_speech', 1.0) >= 0.40
+    ]
+    if len(cand) < 3:
+        cand = [i for i, m in enumerate(meta) if m['dur_sec'] >= 0.8 and m['peak_db'] > -45.0]
+    if not cand:
+        cand = list(range(len(meta)))
+
+    ec = unit[cand]
+    sim_mat = ec @ ec.T
+    medoid = cand[int(np.argmax(sim_mat.mean(axis=1)))]
+    sims0 = ec @ unit[medoid]
+    thr = float(np.percentile(sims0, 30)) if len(cand) >= 3 else -1.0
+    keep = [cand[k] for k in range(len(cand)) if sims0[k] >= thr]
+    weights = np.array([max(0.1, meta[i]['dur_sec']) for i in keep], dtype=np.float64)
+    anchor = (unit[keep] * weights[:, None]).sum(axis=0)
+    norm = float(np.linalg.norm(anchor))
+    assert norm > 0 and np.isfinite(anchor).all(), norm
+    anchor = (anchor / norm).astype(np.float32)
+    ref_med_db = float(np.median([meta[i]['med_db'] for i in keep]))
+    return anchor, ref_med_db
+
+
+def should_reject_island(
+    dur_sec: float,
+    sim: float,
+    peak_db: float,
+    med_db: float,
+    ref_med_db: float,
+) -> tuple[bool, str]:
+    """Decide whether a voiced island is non-streamer background vocal/singing leakage."""
+    if dur_sec >= REJECT_DUR_STRONG and sim < REJECT_SIM_STRONG:
+        return True, 'speaker_mismatch'
+    if dur_sec >= REJECT_DUR_QUIET and med_db < ref_med_db - REJECT_QUIET_DROP_DB and sim < REJECT_SIM_QUIET:
+        return True, 'quiet_non_target_vocal'
+    if dur_sec >= REJECT_DUR_BLIP and peak_db < ref_med_db - REJECT_BLIP_PEAK_DROP_DB and sim < REJECT_SIM_BLIP:
+        return True, 'quiet_non_target_blip'
+    return False, ''
+
+
+def mute_rejected_islands(
+    audio: np.ndarray,
+    sr: int,
+    islands: list[dict],
+    rejected: list[bool],
+    *,
+    fps: int = FPS,
+    fade_ms: float = ISLAND_FADE_MS,
+) -> np.ndarray:
+    """Zero rejected islands using a smooth raised-cosine envelope; exact zeros if all rejected."""
+    assert len(islands) == len(rejected), (len(islands), len(rejected))
+    if not any(rejected):
+        return audio.astype(np.float32, copy=True)
+    if all(rejected):
+        return np.zeros_like(audio, dtype=np.float32)
+    step = sr // fps
+    n_samples = audio.shape[0]
+    n_frames = math.ceil(n_samples / step)
+    keep_frames = np.ones(n_frames, dtype=np.bool_)
+    protected = np.zeros(n_frames, dtype=np.bool_)
+    for isl, rej in zip(islands, rejected, strict=True):
+        if not rej:
+            protected[max(0, isl['start_frame'] - 2):min(n_frames, isl['end_frame'] + 2)] = True
+    for isl, rej in zip(islands, rejected, strict=True):
+        if rej:
+            lo = max(0, isl['start_frame'] - 3)
+            hi = min(n_frames, isl['end_frame'] + 3)
+            keep_frames[lo:hi] &= protected[lo:hi]
+    gain = smooth_mask_gain(keep_frames, n_samples, sr, fps=fps, fade_ms=fade_ms, floor_db=None)
+    out = audio * gain[:, None] if audio.ndim == 2 else audio * gain
+    assert out.shape == audio.shape and np.isfinite(out).all()
+    return out.astype(np.float32, copy=False)
+
+
+def normalize_asr_text(text: str) -> str:
+    """Keep only CJK + ASCII alphanumeric characters for deterministic truncation diffing."""
+    return re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]+', '', text or '').lower()
+
+
+def compute_boundary_truncation(window_text: str, clean_text: str) -> dict:
+    """Compare onset-window ungated ASR vs final clean ASR to detect chopped start/end words."""
+    win_norm = normalize_asr_text(window_text)
+    cln_norm = normalize_asr_text(clean_text)
+    if not win_norm:
+        return dict(
+            window_chars=0, clean_chars=len(cln_norm), del_chars=0, del_rate=0.0,
+            onset_del_chars=0, onset_del_text='', offset_del_chars=0, offset_del_text='',
+        )
+    if not cln_norm:
+        return dict(
+            window_chars=len(win_norm), clean_chars=0, del_chars=len(win_norm), del_rate=1.0,
+            onset_del_chars=len(win_norm), onset_del_text=win_norm,
+            offset_del_chars=0, offset_del_text='',
+        )
+    matcher = SequenceMatcher(None, win_norm, cln_norm, autojunk=False)
+    opcodes = matcher.get_opcodes()
+    del_chars = sum(i2 - i1 for tag, i1, i2, _j1, _j2 in opcodes if tag == 'delete')
+    equal_blocks = [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in opcodes if tag == 'equal']
+
+    onset_del_chars = 0
+    offset_del_chars = 0
+    if equal_blocks:
+        first_i1, _first_i2, first_j1, _first_j2 = equal_blocks[0]
+        if first_i1 > 0 and first_j1 == 0:
+            onset_del_chars = first_i1
+        _last_i1, last_i2, _last_j1, last_j2 = equal_blocks[-1]
+        if last_i2 < len(win_norm) and last_j2 == len(cln_norm):
+            offset_del_chars = len(win_norm) - last_i2
+    else:
+        onset_del_chars = len(win_norm)
+
+    return dict(
+        window_chars=len(win_norm),
+        clean_chars=len(cln_norm),
+        del_chars=int(del_chars),
+        del_rate=float(del_chars / len(win_norm)),
+        onset_del_chars=int(onset_del_chars),
+        onset_del_text=win_norm[:onset_del_chars],
+        offset_del_chars=int(offset_del_chars),
+        offset_del_text=win_norm[len(win_norm) - offset_del_chars:] if offset_del_chars else '',
+    )
+
+
+def evaluate_audit_alerts(record: dict) -> list[str]:
+    """Compute independent, non-circular quality alerts for one kept segment."""
+    alerts = []
+    asr = record.get('asr') or {}
+    spk = record.get('speaker') or {}
+    clean = record.get('clean') or {}
+
+    if asr.get('clean_chars', 0) == 0:
+        alerts.append('empty_clean_asr')
+    if asr.get('onset_del_chars', 0) >= 1:
+        alerts.append('onset_truncation')
+    if asr.get('offset_del_chars', 0) >= 2:
+        alerts.append('offset_truncation')
+    post_min_sim = spk.get('post_min_sim')
+    if post_min_sim is not None and post_min_sim < ALERT_SPEAKER_SIM:
+        alerts.append('low_speaker_sim')
+    if clean.get('ced_music', 0.0) >= ALERT_MUSIC_RESIDUAL:
+        alerts.append('high_music_residual')
+    if clean.get('ced_singing', 0.0) >= ALERT_SINGING_RESIDUAL:
+        alerts.append('high_singing_residual')
+    if clean.get('cal_lip_drop', 0.0) >= ALERT_LIP_DROP:
+        alerts.append('high_lip_drop')
+    return alerts
+
+
+def _island_wave_16k(audio_mono: np.ndarray, sr: int, island: dict) -> np.ndarray:
+    step = sr // FPS
+    seg = audio_mono[island['start_frame'] * step:min(len(audio_mono), island['end_frame'] * step)]
+    w16 = resample_audio(seg, sr, EVAL_16K_SR)
+    if len(w16) < MIN_CAMP_SAMPLES:
+        w16 = np.pad(w16, (0, MIN_CAMP_SAMPLES - len(w16)))
+    peak = float(np.abs(w16).max())
+    if peak > 1e-6:
+        w16 = w16 / peak * 0.5
+    return w16.astype(np.float32)
+
+
+def _embed_waves(campp_model, waves_16k: list[np.ndarray]) -> np.ndarray:
+    import torch
+    from funasr.models.campplus.utils import extract_feature
+
+    if not waves_16k:
+        return np.zeros((0, 192), dtype=np.float32)
+    vectors = []
+    with torch.inference_mode():
+        for offset in range(0, len(waves_16k), CAMP_BATCH):
+            batch = [torch.from_numpy(w) for w in waves_16k[offset:offset + CAMP_BATCH]]
+            feats, _, _ = extract_feature(batch)
+            assert feats.ndim == 3 and feats.shape[-1] == 80, feats.shape
+            emb = campp_model(feats.float().cuda()).cpu().numpy()
+            assert emb.shape == (len(batch), 192) and np.isfinite(emb).all(), emb.shape
+            vectors.append(emb)
+    out = np.concatenate(vectors, axis=0)
+    norms = np.linalg.norm(out, axis=1, keepdims=True)
+    return (out / np.maximum(norms, 1e-8)).astype(np.float32)
+
+
+def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
+    """Run CAM++ island verification per video on gated clean_segments and mute non-streamer leaks."""
+    from . import stage2_denoise_pool as pool
+
+    by_video = {}
+    for row in rows:
+        by_video.setdefault(row['video_id'], []).append(row)
+
+    results = {}
+    for vid, vrows in by_video.items():
+        audio_map = {}
+        anchor_meta, anchor_waves = [], []
+        for row in vrows:
+            cid = row['segment_id']
+            path = pool.clean_path(out, row)
+            wav, rate = sf.read(path, dtype='float32', always_2d=True)
+            assert rate == SR and len(wav) == row['end_sample'] - row['start_sample'], (path, wav.shape)
+            mono = wav.mean(axis=1)
+            audio_map[cid] = (path, wav, mono, row)
+            for isl in detect_voiced_islands(mono, SR, thr_db=ANCHOR_THR_DB):
+                anchor_meta.append(dict(isl, segment_id=cid, ced_speech=row['ced_speech']))
+                anchor_waves.append(_island_wave_16k(mono, SR, isl))
+
+        if not anchor_waves:
+            for row in vrows:
+                results[row['segment_id']] = dict(
+                    anchor_ref_db=-40.0, total_islands=0, muted_islands=0, muted_ratio=0.0,
+                    pre_min_sim=None, post_min_sim=None, post_mean_sim=None,
+                    all_muted=not audio_map[row['segment_id']][2].any(),
+                    islands=[],
+                )
+            continue
+
+        anchor_embs = _embed_waves(campp_model, anchor_waves)
+        anchor, ref_med_db = build_speaker_anchor(anchor_embs, anchor_meta)
+        scan_thr_db = max(ISLAND_MIN_THR_DB, ref_med_db - 32.0)
+
+        # Second pass at adaptive low threshold to catch quiet leaked background singing.
+        seg_islands = {}
+        all_waves = []
+        wave_slices = {}
+        for row in vrows:
+            cid = row['segment_id']
+            mono = audio_map[cid][2]
+            isls = detect_voiced_islands(mono, SR, thr_db=scan_thr_db)
+            seg_islands[cid] = isls
+            start_idx = len(all_waves)
+            for isl in isls:
+                all_waves.append(_island_wave_16k(mono, SR, isl))
+            wave_slices[cid] = (start_idx, len(all_waves))
+
+        all_embs = _embed_waves(campp_model, all_waves)
+        all_sims = (all_embs @ anchor).tolist() if len(all_embs) else []
+
+        for row in vrows:
+            cid = row['segment_id']
+            path, wav, mono, _ = audio_map[cid]
+            isls = seg_islands[cid]
+            s_idx, e_idx = wave_slices[cid]
+            sims = all_sims[s_idx:e_idx]
+
+            rejected = []
+            island_records = []
+            for isl, sim in zip(isls, sims, strict=True):
+                rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
+                rejected.append(rej)
+                island_records.append(dict(
+                    start_sec=round(isl['start_sec'], 3), end_sec=round(isl['end_sec'], 3),
+                    dur_sec=round(isl['dur_sec'], 3), peak_db=round(isl['peak_db'], 2),
+                    med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
+                    rejected=bool(rej), reason=reason,
+                ))
+
+            muted_frames = sum(
+                isl['end_frame'] - isl['start_frame']
+                for isl, rej in zip(isls, rejected, strict=True) if rej
+            )
+            total_frames = max(1, math.ceil(len(mono) / FRAME))
+            t_write = monotonic()
+            updated = wav if wav.shape[1] == 2 else mono
+            if any(rejected):
+                updated = mute_rejected_islands(updated, SR, isls, rejected)
+            has_signal = bool(updated.any())
+            if not has_signal:
+                path.unlink(missing_ok=True)
+            elif any(rejected):
+                length = row['end_sample'] - row['start_sample']
+                assert validate_waveform(updated, SR, length / SR) == 0., cid
+                sf.write(path, updated, SR, subtype='PCM_16')
+                saved = read_span(path, 0, length, wav.shape[1])
+                assert sf.info(path).frames == length and sf.info(path).subtype == 'PCM_16', path
+                has_signal = bool(saved.any())
+                if not has_signal:
+                    path.unlink(missing_ok=True)
+
+            kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
+            results[cid] = dict(
+                anchor_ref_db=round(ref_med_db, 2),
+                scan_thr_db=round(scan_thr_db, 2),
+                total_islands=len(isls),
+                muted_islands=int(sum(rejected)),
+                muted_ratio=round(muted_frames / total_frames, 6),
+                pre_min_sim=round(min(sims), 4) if sims else None,
+                post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
+                post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,
+                all_muted=not has_signal,
+                write_start=t_write,
+                write_end=monotonic(),
+                islands=island_records,
+            )
+    return results
+
+
+def _onset_window_audio(ungated_seg: np.ndarray, clean_mono: np.ndarray, sr: int = SR) -> np.ndarray:
+    """Keep ungated audio within [island - 0.8s, island + 0.4s] around every surviving clean island."""
+    n_samples = len(clean_mono)
+    n_frames = math.ceil(n_samples / FRAME)
+    islands = detect_voiced_islands(clean_mono, sr, thr_db=ANCHOR_THR_DB, gap_frames=ISLAND_GAP_FRAMES, min_frames=3)
+    if not islands:
+        return ungated_seg
+    pre = round(ONSET_WINDOW_PRE_SEC * FPS)
+    post = round(ONSET_WINDOW_POST_SEC * FPS)
+    mask = np.zeros(n_frames, dtype=np.bool_)
+    for isl in islands:
+        mask[max(0, isl['start_frame'] - pre):min(n_frames, isl['end_frame'] + post)] = True
+    gain = smooth_mask_gain(mask, n_samples, sr, fps=FPS, fade_ms=20.0, floor_db=None)
+    return (ungated_seg * gain).astype(np.float32, copy=False)
+
+
+def audit_asr_truncation(sv_model, rows: list[dict], out) -> dict:
+    """Run independent SenseVoice comparison between onset-window ungated SE and final clean audio."""
+    from src.eval.eval_nvasr import parse_text
+    from . import stage2_denoise_pool as pool
+    from .router import R0
+
+    results = {}
+    for row in rows:
+        cid, vid = row['segment_id'], row['video_id']
+        length = row['end_sample'] - row['start_sample']
+        clean_wav = read_span(pool.clean_path(out, row), 0, length).mean(axis=1)
+
+        if row['route'] == R0:
+            ungated_seg = read_span(wav_path(vid), row['start_sample'], row['end_sample'], 2).mean(axis=1)
+        else:
+            ctx_lo, ctx_hi = pool.context_bounds(row)
+            ungated_ctx = read_span(pool.ungated_path(out, row), 0, ctx_hi - ctx_lo, 1)[:, 0]
+            ungated_seg = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
+        assert len(ungated_seg) == length, (cid, len(ungated_seg), length)
+
+        win_audio = _onset_window_audio(ungated_seg, clean_wav, SR)
+        clean_16k = resample_audio(clean_wav, SR, EVAL_16K_SR)
+        win_16k = resample_audio(win_audio, SR, EVAL_16K_SR)
+
+        pred_clean, = sv_model.generate(input=clean_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
+        pred_win, = sv_model.generate(input=win_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
+        parsed_clean = parse_text(cid, '', pred_clean['text'])
+        parsed_win = parse_text(cid, '', pred_win['text'])
+        diff = compute_boundary_truncation(parsed_win['sv_clean_text'], parsed_clean['sv_clean_text'])
+        results[cid] = dict(
+            sv_clean_text=parsed_clean['sv_clean_text'],
+            sv_clean_events=parsed_clean['sv_events'],
+            sv_window_text=parsed_win['sv_clean_text'],
+            **diff,
+        )
+    return results

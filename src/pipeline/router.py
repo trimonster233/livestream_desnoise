@@ -19,13 +19,18 @@ def route_segment(row):
     rooms, bgm = row['room_face_count'], row['sv_has_bgm']
     if type(rooms) is not int or rooms < 1 or type(bgm) is not bool:
         raise ValueError(f"{row.get('segment_id')}: room_face_count={rooms}, sv_has_bgm={bgm}")
+    diar_spk = row.get('diarizen_est_speakers')
+    if diar_spk is not None and (type(diar_spk) is not int or diar_spk < 0):
+        raise ValueError(f"{row.get('segment_id')}: diarizen_est_speakers={diar_spk}")
     speech, music, singing = row['ced_speech'], row['ced_music'], row['ced_singing']
     diar, visual = row['diarizen_overlap_ratio'], row['visual_overlap_ratio']
     flags = []
     if row['valid_seed_ratio'] < 0.02:
         route = NO_LIP
         flags.append('no_target_lip_activity')
-    elif speech < 0.30 and (music >= 0.20 or singing >= 0.015):
+    elif (speech < 0.30 and (music >= 0.20 or singing >= 0.015)) or (
+        speech < 0.20 and (bgm or music >= 0.10) and diar_spk == 0
+    ):
         route = SINGING
         flags.append('singing_or_bgm_only')
     elif (rooms >= 2 and (visual >= 0.05 or diar >= 0.08)) or (rooms == 1 and music < 0.10 and diar >= 0.15):

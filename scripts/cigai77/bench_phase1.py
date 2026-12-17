@@ -562,7 +562,7 @@ def video_crops(path, count, detector, stride, batch):
     return crop_faces(gray, interpolate_boxes(count, indices, boxes))
 
 
-def visual_scores(network, raw, crops):
+def visual_scores(network, raw, crops, *, overlap=False):
     import python_speech_features
     import torch
     from src.eval import eval_video_asd as asd
@@ -575,23 +575,42 @@ def visual_scores(network, raw, crops):
     assert features.shape == (len(crops) * asd.MFCC_PER_FRAME - 1, asd.MFCC_DIM), features.shape
     sound = torch.from_numpy(np.pad(features, ((0, 1), (0, 0)), mode='edge')).float().cuda()
     visual = torch.from_numpy(crops).float().cuda()
-    scores = []
     model = network['model']
+
+    def _window_score(start, end):
+        audio = model.forward_audio_frontend(sound[None, start * asd.MFCC_PER_FRAME:end * asd.MFCC_PER_FRAME])
+        face = model.forward_visual_frontend(visual[None, start:end])
+        assert face.shape == audio.shape, (start, face.shape, audio.shape)
+        with torch.backends.cudnn.flags(enabled=False):
+            joint = model.forward_audio_visual_backend(audio, face)
+        score = network['lossAV'](joint)
+        assert score.shape == (end - start,), (start, end, score.shape)
+        return score
+
+    n = len(crops)
+    if not overlap:
+        scores = []
+        for seconds in asd.CONTEXT_SECONDS:
+            window = seconds * asd.FPS
+            logits = [_window_score(start, min(start + window, n)) for start in range(0, n, window)]
+            scores.append(np.concatenate(logits))
+        return np.mean(scores, axis=0, dtype=np.float64)
+
+    acc = np.zeros(n, dtype=np.float64)
+    cnt = np.zeros(n, dtype=np.float64)
     for seconds in asd.CONTEXT_SECONDS:
         window = seconds * asd.FPS
-        logits = []
-        for start in range(0, len(crops), window):
-            end = min(start + window, len(crops))
-            audio = model.forward_audio_frontend(sound[None, start * asd.MFCC_PER_FRAME:end * asd.MFCC_PER_FRAME])
-            face = model.forward_visual_frontend(visual[None, start:end])
-            assert face.shape == audio.shape, (start, face.shape, audio.shape)
-            with torch.backends.cudnn.flags(enabled=False):
-                joint = model.forward_audio_visual_backend(audio, face)
-            score = network['lossAV'](joint)
-            assert score.shape == (end - start,), (start, end, score.shape)
-            logits.append(score)
-        scores.append(np.concatenate(logits))
-    return np.mean(scores, axis=0, dtype=np.float64)
+        hop = max(12, window // 2)
+        starts = list(range(0, max(1, n - window + 1), hop))
+        tail = max(0, n - window)
+        if starts[-1] != tail:
+            starts.append(tail)
+        for start in starts:
+            end = min(start + window, n)
+            acc[start:end] += _window_score(start, end)
+            cnt[start:end] += 1.0
+    assert (cnt > 0).all() and np.isfinite(acc).all(), (n, cnt.min())
+    return acc / cnt
 
 
 def prepare_visual(job):
