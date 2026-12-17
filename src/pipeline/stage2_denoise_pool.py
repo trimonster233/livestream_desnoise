@@ -132,7 +132,7 @@ def separate(cascade, audio, row, work):
     return overlap_add(up / peak, WINDOW, OVERLAP, restore) * peak
 
 
-def batch_enhance(infer, rows):
+def batch_enhance(infer, rows, *, batch_size=BATCH):
     """Pack the Phase 1 eight-second windows across segments, then reproduce runner OLA."""
     chunks, seeds, spans = [], [], []
     for row in rows:
@@ -146,8 +146,8 @@ def batch_enhance(infer, rows):
         spans.append((audio, begin, len(chunks)))
     outputs = [None] * len(chunks)
     active = [i for i, chunk in enumerate(chunks) if chunk.any()]
-    for start in range(0, len(active), BATCH):
-        indices = active[start:start + BATCH]
+    for start in range(0, len(active), batch_size):
+        indices = active[start:start + batch_size]
         batch = np.stack([chunks[i] for i in indices])
         assert (batch.std(axis=1) > 0).all(), (indices, [row['segment_id'] for row in rows])
         enhanced = infer(batch, [seeds[i] for i in indices], steps=FLOW_STEPS)

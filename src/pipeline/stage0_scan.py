@@ -182,12 +182,14 @@ def scan_visual(models, tasks, work):
     return [task['name'] for task in tasks]
 
 
-def refine_visual_and_gate(net, rows, out):
+def refine_visual_and_gate(net, rows, out, *, crops_dir=None, cache_root=None):
     """Re-score kept R1/R2/R3 segments with Light-ASD on denoised audio, then apply backtrack gating."""
     import soundfile as sf
     from time import monotonic
     from . import stage2_denoise_pool as pool
 
+    crops_root = crops_dir if crops_dir is not None else out / 'work'
+    asd_root = cache_root if cache_root is not None else out
     cache = {}
     refined_dir = out / 'work' / 'refined_asd'
     refined_dir.mkdir(parents=True, exist_ok=True)
@@ -195,7 +197,7 @@ def refine_visual_and_gate(net, rows, out):
     for row in rows:
         vid, cid = row['video_id'], row['segment_id']
         if vid not in cache:
-            cache[vid] = load_cache(out, vid)
+            cache[vid] = load_cache(asd_root, vid)
         ctx_lo, ctx_hi = pool.context_bounds(row)
         ungated_path = pool.ungated_path(out, row)
         ungated_ctx = read_span(ungated_path, 0, ctx_hi - ctx_lo, 1)[:, 0]
@@ -212,7 +214,7 @@ def refine_visual_and_gate(net, rows, out):
         audio_slice = ungated_ctx[s0:s1]
         assert 0 <= (a_last - a_first) * FRAME - len(audio_slice) < FRAME, (cid, len(audio_slice), a_first, a_last)
 
-        crops_h = pool.target_crops(out / 'work', vid, a_first, a_last)
+        crops_h = pool.target_crops(crops_root, vid, a_first, a_last)
         denoised_h = phase1.visual_scores(net, audio_slice, stabilize_crops(crops_h), overlap=True)
         denoised_scores = denoised_h[seg_first - a_first:seg_last - a_first]
 

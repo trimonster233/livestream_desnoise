@@ -182,6 +182,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         </article>""")
 
     sec = report["seconds"]
+    is_key_mode = report.get("mode") == "key_cases_low_vram_v2"
     total_dur = float(report.get("duration_sec", 1893.312))
     steady_x = total_dur / max(1e-6, float(sec["steady_compute"]))
     cold_x = total_dur / max(1e-6, float(sec["through_stitch"]))
@@ -192,6 +193,19 @@ def build_spotcheck_page(run_dir: Path) -> Path:
     qall = report["quality"]["all"]
     al_sum = report.get("alerts") or {}
     al_chip = f'<b class="rec">独立告警 {al_sum["alerted_segments"]}/{al_sum["total_checked"]} 段</b>' if al_sum else ""
+    speed_chips = (
+        f'<b class="rec">v2 关键用例验证 {total_segs} 段 ({num(sec.get("key_cases_wall", 0.0), 1)}s)</b>'
+        if is_key_mode else
+        f'<b class="rec">稳态 {num(sec["steady_compute"], 1)}s ({num(steady_x, 1)}× 实时)</b>'
+        f'<b class="rec">含冷启动 {num(sec["through_stitch"], 1)}s ({num(cold_x, 1)}× 实时)</b>'
+    )
+    overview_totals = (
+        f'基于 5 条完整直播精选 <b>{total_segs} 条关键回归与代表段</b>（含 4 条问题回归 + 3 条低声纹风险段 + 全 6 类路由）→ '
+        f'v2（修复 A–F + CAM++ 声纹过滤）保留 <b>{kept_segs} 段</b>、拦截 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>。'
+        if is_key_mode else
+        f'5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ 4 卡自动分流保留 <b>{kept_segs} 段</b>、'
+        f'丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含 4 条回归案例与全部 6 类路由）。'
+    )
     payload = json.dumps({
         "segments": [{"segment_id": s["segment_id"], "route": s["route"],
                       "raw_gain_db": s["raw_gain_db"], "clean_gain_db": s["clean_gain_db"]} for s in segments]
@@ -199,12 +213,11 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>5 视频四卡分流清洗效果抽检工作台</title><style>{CSS}</style></head><body><main>
+<title>5 视频四卡分流清洗效果抽检工作台 (v2)</title><style>{CSS}</style></head><body><main>
 <header class="mast"><div class="crumb"><i class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></i>
-  四卡高并发分流清洗 <span>/</span> 5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检</div>
+  四卡分流清洗 v2 <span>/</span> {'23 条关键用例复核' if is_key_mode else f'5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检'}</div>
   <div class="stats">
-    <b class="rec">稳态 {num(sec['steady_compute'], 1)}s ({num(steady_x, 1)}× 实时)</b>
-    <b class="rec">含冷启动 {num(sec['through_stitch'], 1)}s ({num(cold_x, 1)}× 实时)</b>
+    {speed_chips}
     <b class="rec">漏音 {num(qall['raw']['cal_non_lip_leak']*100, 1)}% → {num(qall['clean']['cal_non_lip_leak']*100, 1)}%</b>
     <b class="rec">CED音乐 {num(qall['raw']['ced_music'], 3)} → {num(qall['clean']['ced_music'], 3)}</b>
     {al_chip}
@@ -212,8 +225,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 </header>
 <section class="overview">
   <div>
-    <h1>分流清洗效果 · 音画同步抽检</h1>
-    <p class="totals">5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ 4 卡自动分流保留 <b>{kept_segs} 段</b>、丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含 4 条回归案例与全部 6 类路由）。</p>
+    <h1>分流清洗效果 · 音画同步抽检 (v2)</h1>
+    <p class="totals">{overview_totals}</p>
     <p class="hint">点击任意音频的 <b>▶ 同刻切听</b> 或按键盘 <kbd>1</kbd>（Raw）/ <kbd>2</kbd>（清洗后）可在同一毫秒无缝切换，右侧视频自动同步口型。</p>
   </div>
   <div class="jump"><table><caption>按路由跳转</caption><thead><tr><th>路由</th><th>片段</th><th>数</th></tr></thead><tbody>{''.join(jumps)}</tbody></table></div>
