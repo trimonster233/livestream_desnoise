@@ -1,0 +1,424 @@
+"""Build an offline-capable synced video+audio spotcheck workbench for routed pipeline results."""
+
+import argparse
+from collections import defaultdict
+from html import escape
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
+
+
+ROUTE_META = {
+    "R0_CLEAN_PASSTHROUGH": ("R0 · 干净直通 48k + 软门控", "pass", "原生 48 kHz 直通，免去噪"),
+    "R1_STANDARD_SE": ("R1 · 常规去噪 (TF-GridNet 48k + 门控)", "pass", "H1 判别式 48k 主力，快且保真"),
+    "R2_HEAVY_BGM_FLOW": ("R2 · 重度原唱 (BSRNN-Flow 48k + 门控)", "pass", "H2 流匹配 48k N=15，强原唱专杀"),
+    "R3_AV_OVERLAP": ("R3 · 多人同刻重叠 (AV-TSE 级联 + 门控)", "pass", "H3 TFGridNet→AV_MossFormer2_TSE→SR48k"),
+    "R_DROP_NO_LIP": ("DROP · 无有效目标口型（自动剔除）", "filter", "闭嘴纯原唱 / 非目标连麦队友，输出归零"),
+    "R_DROP_SINGING_OR_BGM": ("DROP · 歌唱 / 纯 BGM（自动剔除）", "filter", "主播唱歌或纯音乐段，输出归零"),
+}
+ROUTE_ORDER = tuple(ROUTE_META)
+
+
+def h(val):
+    return escape(str(val), quote=True)
+
+
+def num(val, dec=2):
+    return "—" if val is None else f"{val:.{dec}f}"
+
+
+def chip(text, cls=""):
+    return f'<span class="chip {cls}">{h(text)}</span>'
+
+
+def build_spotcheck_page(run_dir: Path) -> Path:
+    pack = run_dir / "spotcheck_pack"
+    report = json.loads((run_dir / "pipeline_report.json").read_text(encoding="utf-8"))
+    manifest = [json.loads(l) for l in (pack / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    qa = {}
+    qa_path = run_dir / "quality_audit.jsonl"
+    if qa_path.exists():
+        for l in qa_path.read_text(encoding="utf-8").splitlines():
+            if l.strip():
+                row = json.loads(l)
+                qa[row["segment_id"]] = row
+
+    # Calibration gains from pipeline report (so Raw and Routed Clean play at equal active-speech loudness -24 dBFS!)
+    cal = report.get("calibration") or {}
+    raw_gain = cal.get("raw", {}).get("gain_db", 0.0)
+    cln_gain = cal.get("clean", {}).get("gain_db", 0.0)
+    # Clamp to safe WebAudio bounds
+    raw_gain = max(-12.0, min(24.0, float(raw_gain)))
+    cln_gain = max(-12.0, min(24.0, float(cln_gain)))
+
+    # Validate media files inside pack root
+    root = pack.resolve()
+    segments = []
+    for row in manifest:
+        for key, suf in (("video", ".mp4"), ("raw", ".flac"), ("routed_clean", ".flac")):
+            rel = Path(row[key])
+            fp = (root / rel).resolve()
+            if rel.is_absolute() or ".." in rel.parts or rel.suffix.lower() != suf or not fp.is_relative_to(root) or not fp.is_file():
+                raise ValueError(f"Invalid {key} path for {row['segment_id']}: {rel}")
+        q = qa.get(row["segment_id"])
+        is_drop = row["route"].startswith("R_DROP")
+        segments.append({
+            **row,
+            "qa": q,
+            "raw_gain_db": raw_gain,
+            "clean_gain_db": 0.0 if is_drop else cln_gain,
+        })
+
+    # Order segments by ROUTE_ORDER
+    order_idx = {r: i for i, r in enumerate(ROUTE_ORDER)}
+    segments.sort(key=lambda s: (order_idx.get(s["route"], 99), s["segment_id"]))
+
+    by_route = defaultdict(list)
+    for s in segments:
+        by_route[s["route"]].append(s)
+
+    tabs, jumps = [], []
+    for rt in ROUTE_ORDER:
+        grp = by_route.get(rt)
+        if not grp:
+            continue
+        title, cls, _ = ROUTE_META[rt]
+        tabs.append(f'<button type="button" data-filter="{h(rt)}" aria-pressed="false">{h(rt)} ({len(grp)})</button>')
+        links = " ".join(f'<a href="#seg-{h(s["segment_id"])}">{h(s["segment_id"])}</a>' for s in grp)
+        jumps.append(f'<tr><th scope="row"><span class="chip {cls}">{h(title)}</span></th><td>{links}</td><td>{len(grp)}</td></tr>')
+
+    cards_html = []
+    for s in segments:
+        sid = h(s["segment_id"])
+        rt = s["route"]
+        rtitle, rcls, rdesc = ROUTE_META.get(rt, (rt, "", ""))
+        q = s["qa"]
+        is_drop = rt.startswith("R_DROP")
+        flag_chips = "".join(chip(f, "filter") for f in (s.get("flags") or []))
+        head_chips = " ".join([
+            chip(s["video_id"]),
+            chip(f"唇动有效种子 {num(s['valid_seed_ratio'] * 100, 1)}%"),
+            chip(f"门控开启 {num(s['asd_gate_open_ratio'] * 100, 1)}%"),
+            chip(f"视觉重叠 {num(s['visual_overlap_ratio'] * 100, 1)}%") if s.get("room_face_count", 1) >= 2 else "",
+            chip(f"DiariZen重叠 {num(s['diarizen_overlap_ratio'] * 100, 1)}%"),
+            chip(f"CED音乐 {num(s['ced_music'], 3)} / 语音 {num(s['ced_speech'], 3)}"),
+            chip("SenseVoice BGM", "filter") if s.get("sv_has_bgm") else chip("无 SV-BGM", "pass"),
+            flag_chips,
+        ])
+        raw_chips = [chip("原始直播音频")]
+        cln_chips = [chip(rtitle, rcls)]
+        if q:
+            qr, qc = q["raw"], q["clean"]
+            raw_chips += [
+                chip(f"CED音乐 {num(qr['ced_music'], 3)}"),
+                chip(f"PQ/PC {num(qr['ab_pq'])} / {num(qr['ab_pc'])}"),
+                chip(f"闭嘴漏音(校准) {num(qr['cal_non_lip_leak'], 3)}", "filter" if qr["cal_non_lip_leak"] > 0.1 else ""),
+            ]
+            cln_chips += [
+                chip(f"CED音乐 {num(qc['ced_music'], 3)} (Δ{num(qc['ced_music'] - qr['ced_music'], 3)})", "pass" if qc["ced_music"] < 0.08 else ""),
+                chip(f"PQ/PC {num(qc['ab_pq'])} / {num(qc['ab_pc'])}"),
+                chip(f"闭嘴漏音(校准) {num(qc['cal_non_lip_leak'], 3)}", "pass" if qc["cal_non_lip_leak"] < 0.05 else "filter"),
+                chip(f"唇动误删(校准) {num(qc['cal_lip_drop'], 3)}"),
+            ]
+        else:
+            cln_chips.append(chip("已被前置路由拦截 · 整轨归零静音（0 算力去噪）", "filter"))
+
+        raw_chips.append('<span class="chip gain"></span>')
+        cln_chips.append('<span class="chip gain"></span>')
+
+        vid_src = h(quote(s["video"], safe="/"))
+        raw_src = h(quote(s["raw"], safe="/"))
+        cln_src = h(quote(s["routed_clean"], safe="/"))
+
+        cards_html.append(f"""
+        <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}">
+          <header class="segment-head with-video">
+            <div>
+              <div class="section-heading">
+                <div><div class="bucket-title {rcls}">{h(rtitle)}</div><h2>{sid}</h2><p class="segment-note">{h(rdesc)}</p></div>
+                <button class="reset" type="button">↺ 重置到 0s</button>
+              </div>
+              <div class="meta"><b>{num(s['start_sec'])} – {num(s['end_sec'])} s</b> <span>{num(s['duration_sec'])} 秒</span> {head_chips}</div>
+              <p class="raw-text"><span>SenseVoice 粗转写</span> {h(s.get('sv_text') or '（空）')}</p>
+            </div>
+            <video muted playsinline preload="metadata" controls src="{vid_src}" aria-label="{sid} 同步口型视频"></video>
+          </header>
+          <div class="model-row" data-track="raw">
+            <div class="strip">
+              <div class="model-title"><b class="code">1 · RAW</b> <strong>原始直播音频</strong></div>
+              <audio controls preload="metadata" src="{raw_src}" aria-label="{sid} 原始音频"></audio>
+              <button type="button" class="listen">▶ 同刻切听</button>
+            </div>
+            <div class="chips">{''.join(raw_chips)}</div>
+          </div>
+          <div class="model-row" data-track="clean">
+            <div class="strip">
+              <div class="model-title"><b class="code">2 · CLEAN</b> <strong>{'路由丢弃（静音归零）' if is_drop else '分流清洗输出 (48 kHz)'}</strong></div>
+              <audio controls preload="metadata" src="{cln_src}" aria-label="{sid} 清洗后音频"></audio>
+              <button type="button" class="listen">▶ 同刻切听</button>
+            </div>
+            <div class="chips">{''.join(cln_chips)}</div>
+          </div>
+        </article>""")
+
+    sec = report["seconds"]
+    qall = report["quality"]["all"]
+    payload = json.dumps({
+        "segments": [{"segment_id": s["segment_id"], "route": s["route"],
+                      "raw_gain_db": s["raw_gain_db"], "clean_gain_db": s["clean_gain_db"]} for s in segments]
+    }, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
+
+    html = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>5 视频四卡分流清洗效果抽检工作台</title><style>{CSS}</style></head><body><main>
+<header class="mast"><div class="crumb"><i class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></i>
+  四卡高并发分流清洗 <span>/</span> 5 完整视频（31.56 分钟）抽检</div>
+  <div class="stats">
+    <b class="rec">稳态 {num(sec['steady_compute'], 1)}s (20.7× 实时)</b>
+    <b class="rec">含冷启动 {num(sec['through_stitch'], 1)}s (14.6× 实时)</b>
+    <b class="rec">漏音 {num(qall['raw']['cal_non_lip_leak']*100, 1)}% → {num(qall['clean']['cal_non_lip_leak']*100, 1)}%</b>
+    <b class="rec">CED音乐 {num(qall['raw']['ced_music'], 3)} → {num(qall['clean']['ced_music'], 3)}</b>
+  </div>
+</header>
+<section class="overview">
+  <div>
+    <h1>分流清洗效果 · 音画同步抽检</h1>
+    <p class="totals">5 条完整直播（165 段 / 31.56 分钟）→ 4 卡自动分流保留 <b>69 段</b>、前置丢弃 <b>96 段 (57.7%)</b>；下方精选 <b>{len(segments)} 段</b> 覆盖全部 6 类路由（<code>R0/R1/R2/R3/DROP</code>）。</p>
+    <p class="hint">点击任意音频的 <b>▶ 同刻切听</b> 或按键盘 <kbd>1</kbd>（Raw）/ <kbd>2</kbd>（清洗后）可在同一毫秒无缝切换，右侧视频自动同步口型。</p>
+  </div>
+  <div class="jump"><table><caption>按路由跳转</caption><thead><tr><th>路由</th><th>片段</th><th>数</th></tr></thead><tbody>{''.join(jumps)}</tbody></table></div>
+</section>
+<section class="controls">
+  <nav><button type="button" data-filter="" aria-pressed="true">全部 ({len(segments)})</button>{''.join(tabs)}</nav>
+  <div class="switches">
+    <label><input id="norm" type="checkbox" checked>按活跃语音等响度校准 <small>−24 dBFS（静音丢弃段不放大）</small></label>
+    <label><input id="sync" type="checkbox" checked>Raw / Clean 同刻无缝切换</label>
+    <label><input id="video-sync" type="checkbox" checked>联动视频口型对比</label>
+    <small><kbd>Space</kbd> 播放/暂停　<kbd>1</kbd> Raw　<kbd>2</kbd> Clean</small>
+  </div>
+  <div id="notice" role="status"></div>
+</section>
+<div id="cards">{''.join(cards_html)}</div>
+</main>
+<script type="application/json" id="pack-data">{payload}</script>
+<script>{JS}</script>
+</body></html>
+"""
+    page = pack / "index.html"
+    tmp_f = NamedTemporaryFile(mode="w", dir=pack, encoding="utf-8", delete=False)
+    tmp = Path(tmp_f.name)
+    try:
+        with tmp_f:
+            tmp_f.write(html)
+        tmp.replace(page)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return page
+
+
+CSS = """
+:root{color-scheme:dark;--bg:#101415;--panel:#191e20;--line:#354042;--text:#edf1ee;--muted:#a4b4af;
+ --mint:#a5e5bf;--gold:#eac184;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(1440px,100%);padding:0 clamp(14px,4vw,56px) 48px;margin:auto}
+button{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;background:#232b2c;cursor:pointer;padding:6px 12px}
+button:hover,a:hover{color:var(--mint)}button[aria-pressed=true]{background:var(--mint);border-color:var(--mint);color:#15291d;font-weight:650}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,3vw,44px);line-height:1.2;letter-spacing:-.04em}
+h2{font:650 clamp(20px,1.8vw,28px)/1.3 var(--mono)}
+.mast,.crumb,.stats,.section-heading,.meta,.switches,.chips,nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mast,.section-heading{justify-content:space-between}
+.mast{padding:14px 0;border-bottom:1px solid var(--line)}.crumb{gap:12px;font-weight:650}.crumb span{color:#657770}
+.signal{display:inline-flex;height:26px;width:30px;align-items:center;gap:2px;justify-content:center;background:var(--mint);border-radius:5px}
+.signal i{width:2px;height:8px;background:#214a32}.signal i:nth-child(even){height:14px}.signal i:nth-child(3){height:18px}
+.rec{font:600 12px/1.4 var(--mono);background:#233329;color:var(--mint);border:1px solid #415e49;padding:4px 8px;border-radius:4px}
+.overview{display:grid;grid-template-columns:1fr minmax(440px,1.05fr);gap:24px;align-items:center;padding:24px 0}
+.totals{margin:10px 0 8px;color:var(--muted)}.totals b{color:var(--text)}.hint{color:var(--muted);font-size:13.5px}
+.jump{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+table{border-collapse:collapse;width:100%;font-size:13px}caption{text-align:left;font-weight:700;margin-bottom:6px}
+th,td{text-align:left;padding:5px 4px;border-top:1px solid var(--line)}thead th{font-size:11px;color:var(--muted);font-weight:500}
+td:last-child,th:last-child{text-align:right}td a{font:12px var(--mono);color:var(--mint);display:inline-block;padding:2px 4px}
+.controls,article{border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.controls{padding:14px 18px;margin-bottom:20px}.controls nav{border-bottom:1px solid var(--line);padding-bottom:10px}
+nav button{font:12.5px/1.5 var(--mono)}.switches{padding-top:10px;gap:10px 16px;font-size:13px}
+.switches>small{margin-left:auto;color:var(--muted)}kbd{font:12px var(--mono);padding:2px 5px;border:1px solid var(--line);border-radius:4px;background:#232b2c}
+input[type=checkbox]{accent-color:var(--mint);width:16px;height:16px;margin:0}label:has(input){display:inline-flex;align-items:center;gap:7px;cursor:pointer}
+#notice:not(:empty){color:var(--gold);margin-top:8px;font-size:13px}
+article{overflow:hidden;margin-bottom:20px;scroll-margin:12px}[hidden]{display:none!important}
+.segment-head{padding:16px 20px;background:#202829}
+.with-video{display:grid;grid-template-columns:minmax(0,1fr) minmax(200px,30%);align-items:center;gap:16px}
+.with-video video{width:100%;max-height:240px;object-fit:contain;background:#000;border-radius:6px}
+.bucket-title{display:inline-block;background:#273a32;color:var(--mint);padding:2px 8px;border-radius:4px;font:12px/1.6 var(--mono);margin-bottom:4px}
+.bucket-title.filter{background:#392f24;color:var(--gold)}.segment-note{color:var(--muted);font-size:13px;margin-top:2px}
+.meta{margin:8px 0;font-size:13px}.meta b,.code,.chip{font-family:var(--mono)}.raw-text{margin-top:6px;font-size:14px}.raw-text span{font:12px var(--mono);color:var(--muted);margin-right:6px}
+.model-row{padding:12px 20px;border-top:1px solid var(--line);border-left:3px solid transparent}
+.model-row.current{border-left-color:var(--mint);background:#1c2824}
+.strip{display:grid;align-items:center;grid-template-columns:minmax(220px,.8fr) minmax(240px,1.2fr) auto;gap:12px}
+.code{color:var(--mint);margin-right:6px}audio{width:100%;height:36px}.listen{color:var(--mint);font-size:13px;border-color:#486152}
+.chips{gap:5px;margin-top:8px}.chip{padding:2px 7px;background:#242d2e;border-radius:4px;font-size:11.5px;color:#c4d0cb}
+.chip.pass,.chip.gain{color:var(--mint);background:#24372d}.chip.filter{color:var(--gold);background:#392f24}
+@media(max-width:860px){.overview,.with-video{grid-template-columns:1fr}.strip{grid-template-columns:1fr auto}.model-title{grid-column:1/-1}}
+"""
+
+JS = """
+'use strict';
+const pack = JSON.parse(document.querySelector('#pack-data').textContent);
+const cards = Array.from(document.querySelectorAll('article'));
+const norm = document.querySelector('#norm');
+const sync = document.querySelector('#sync');
+const videoSync = document.querySelector('#video-sync');
+const notice = document.querySelector('#notice');
+const clips = new Map();
+const AudioEngine = window.AudioContext || window.webkitAudioContext;
+const useWebAudio = Boolean(AudioEngine) && location.protocol !== 'file:';
+let context = null, active = null, activeCard = cards[0], filter = '', handoff = null;
+
+for (const [idx, card] of cards.entries()) {
+  const video = card.querySelector('video');
+  const meta = pack.segments[idx];
+  for (const row of card.querySelectorAll('.model-row')) {
+    const db = row.dataset.track === 'raw' ? meta.raw_gain_db : meta.clean_gain_db;
+    clips.set(row.querySelector('audio'), {row, card, video, badge: row.querySelector('.gain'), node: null, db});
+  }
+}
+
+function updateGain(clip) {
+  const db = norm.checked ? clip.db : 0;
+  if (clip.node) clip.node.gain.value = 10 ** (db / 20);
+  const label = (db >= 0 ? '+' : '') + db.toFixed(1) + ' dB';
+  if (!norm.checked || !useWebAudio) clip.badge.textContent = '原电平';
+  else if (clip.node && context.state === 'running') clip.badge.textContent = '校准 ' + label;
+  else clip.badge.textContent = '待校准 ' + label;
+}
+
+function connectActive() {
+  if (!active || !norm.checked || !context || context.state !== 'running') return;
+  const clip = clips.get(active);
+  if (!clip.node) {
+    try {
+      const gain = context.createGain();
+      gain.connect(context.destination);
+      context.createMediaElementSource(active).connect(gain);
+      clip.node = gain;
+    } catch { notice.textContent = '当前浏览器无法启用增益校准，按原电平播放。'; }
+  }
+  updateGain(clip);
+}
+
+function enableAudio() {
+  if (!norm.checked && !context) return;
+  if (!useWebAudio) { notice.textContent = 'file:// 直开按原电平试听；运行 python3 serve_local.py 可启用等响度校准。'; return; }
+  if (!context) {
+    context = new AudioEngine();
+    context.onstatechange = () => { connectActive(); clips.forEach(updateGain); };
+  }
+  if (context.state === 'running') connectActive();
+  else context.resume().then(connectActive).catch(() => {});
+}
+
+function alignVideo(audio, video, tol = 0) {
+  if (video && Math.abs(video.currentTime - audio.currentTime) > tol) video.currentTime = audio.currentTime;
+}
+function startVideo(audio) {
+  const v = clips.get(audio).video;
+  if (!v || !videoSync.checked) return;
+  v.muted = true;
+  v.playbackRate = audio.playbackRate;
+  alignVideo(audio, v, v.paused ? 0 : 0.12);
+  if (v.paused) v.play().catch(() => {});
+}
+function pauseVideo(clip) { if (videoSync.checked) clip.video?.pause(); }
+
+function selectAudio(audio) {
+  const next = clips.get(audio);
+  if (active !== audio) {
+    if (active) {
+      const prev = clips.get(active);
+      if (!active.paused && sync.checked && prev.card === next.card) {
+        const pos = active.currentTime;
+        active.pause();
+        handoff = audio;
+        audio.currentTime = Number.isFinite(audio.duration) ? Math.min(pos, audio.duration) : pos;
+      } else {
+        active.pause();
+        if (prev.card !== next.card) pauseVideo(prev);
+      }
+      prev.row.classList.remove('current');
+    }
+    active = audio;
+    next.row.classList.add('current');
+  }
+  activeCard = next.card;
+  enableAudio();
+}
+
+function play(audio) {
+  if (!audio) return;
+  selectAudio(audio);
+  audio.play().catch(err => { if (err.name !== 'AbortError') notice.textContent = '播放失败，请重试。'; });
+}
+
+for (const [audio, clip] of clips) {
+  updateGain(clip);
+  audio.addEventListener('play', () => { if (!audio.paused) { selectAudio(audio); startVideo(audio); } });
+  audio.addEventListener('pause', () => { if (active === audio && audio.paused) pauseVideo(clip); });
+  for (const ev of ['seeking', 'seeked']) {
+    audio.addEventListener(ev, () => {
+      if (!videoSync.checked) return;
+      alignVideo(audio, clip.video, handoff === audio ? 0.12 : 0);
+      if (ev === 'seeked' && handoff === audio) handoff = null;
+    });
+  }
+  audio.addEventListener('timeupdate', () => { if (active === audio && videoSync.checked && !audio.paused) alignVideo(audio, clip.video, 0.12); });
+  audio.addEventListener('pointerdown', enableAudio);
+  clip.row.querySelector('.listen').addEventListener('click', () => play(audio));
+}
+norm.addEventListener('change', () => { notice.textContent = ''; if (norm.checked) enableAudio(); clips.forEach(updateGain); });
+videoSync.addEventListener('change', () => {
+  if (!active) return;
+  const v = clips.get(active).video;
+  if (!v) return;
+  if (!videoSync.checked || active.paused) v.pause();
+  else startVideo(active);
+});
+
+for (const tab of document.querySelectorAll('[data-filter]')) {
+  tab.onclick = () => {
+    filter = tab.dataset.filter;
+    for (const c of cards) c.hidden = !!filter && c.dataset.route !== filter;
+    if (active && clips.get(active).card.hidden) { active.pause(); pauseVideo(clips.get(active)); active = null; }
+    if (activeCard?.hidden) activeCard = cards.find(c => !c.hidden);
+    for (const t of document.querySelectorAll('[data-filter]')) t.setAttribute('aria-pressed', String(t.dataset.filter === filter));
+  };
+}
+for (const card of cards) {
+  card.addEventListener('pointerdown', () => { activeCard = card; });
+  card.querySelector('.reset').onclick = () => {
+    for (const a of card.querySelectorAll('audio')) { a.pause(); a.currentTime = 0; }
+    const v = card.querySelector('video');
+    if (v && videoSync.checked) { v.pause(); v.currentTime = 0; }
+  };
+}
+document.addEventListener('keydown', e => {
+  if (e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input,button,video') || !activeCard) return;
+  const audios = activeCard.querySelectorAll('audio');
+  if ((e.key === '1' || e.key === '2') && audios[Number(e.key) - 1]) { e.preventDefault(); play(audios[Number(e.key) - 1]); }
+  else if (e.code === 'Space') {
+    e.preventDefault();
+    const a = active && clips.get(active).card === activeCard ? active : audios[0];
+    if (a && !a.paused) a.pause(); else play(a);
+  }
+});
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, default=Path(__file__).resolve().parents[2] / "outputs/pipeline/all5")
+    page = build_spotcheck_page(parser.parse_args().run_dir)
+    print(f"Built {page} ({page.stat().st_size:,} bytes)")
+
+
+if __name__ == "__main__":
+    main()
