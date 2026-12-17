@@ -14,12 +14,15 @@ from src.denoise.asd_gate import (
     frame_rms_db,
     stabilize_crops,
 )
-from src.pipeline.router import R0, R1, SINGING, route_segment
+from src.pipeline.router import R0, R1, R2, R3, SINGING, route_segment
+from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
     compute_boundary_truncation,
     detect_voiced_islands,
     evaluate_audit_alerts,
+    find_mixed_island_mute_spans,
+    mute_frame_spans,
     mute_rejected_islands,
     should_reject_island,
 )
@@ -185,3 +188,47 @@ def test_independent_asr_truncation_and_audit_alerts():
         clean=dict(ced_music=0.02, ced_singing=0.001, cal_lip_drop=0.02),
     ))
     assert alerts_good == []
+
+
+def test_sliding_mixed_island_trimmer_and_8gpu_allocation():
+    # live_0027 profile: 140 frames (5.6s) male singer (sim=0.08) abutting 190 frames streamer (sim=0.52)
+    fmax = np.concatenate([np.full(140, 0.08, dtype=np.float32), np.full(190, 0.52, dtype=np.float32)])
+    fdb = np.full(330, -40.0, dtype=np.float32)
+    spans = find_mixed_island_mute_spans(fmax, fdb, ref_med_db=-45.0)
+    assert spans == [(0, 140)]
+
+    # live_0029 profile: 20 quiet edge frames (sim=0.34, -68 dB) + 40 singer frames (sim=0.14) + 80 streamer frames (sim=0.55) + 15 sigh frames (sim=0.25)
+    fmax29 = np.concatenate([
+        np.full(20, 0.34, dtype=np.float32),
+        np.full(40, 0.14, dtype=np.float32),
+        np.full(80, 0.55, dtype=np.float32),
+        np.full(15, 0.25, dtype=np.float32),
+    ])
+    fdb29 = np.concatenate([
+        np.full(20, -68.0, dtype=np.float32),
+        np.full(40, -53.0, dtype=np.float32),
+        np.full(80, -47.0, dtype=np.float32),
+        np.full(15, -60.0, dtype=np.float32),
+    ])
+    # Quiet left edge merges into singer mute [0, 60), while 15-frame (<25) sigh at right is preserved!
+    assert find_mixed_island_mute_spans(fmax29, fdb29, ref_med_db=-45.0) == [(0, 60)]
+
+    # Mute spans zeros [0, 60) and leaves [65, 155) intact
+    audio = np.ones(155 * FRAME, dtype=np.float32) * 0.1
+    out = mute_frame_spans(audio, SR, [(0, 60)], fade_ms=0.0)
+    assert not out[:60 * FRAME].any()
+    np.testing.assert_allclose(out[60 * FRAME:], 0.1, atol=1e-6)
+
+    # 8-GPU allocation uses all 8 GPUs and allows R3 up to 2 cards
+    assert run.parse_gpus('0,1,2,3,4,5,6,7') == tuple(range(8))
+    with pytest.raises(ValueError):
+        run.parse_gpus('0,8')
+    rows = [
+        *[dict(duration_sec=11.0, route=R1) for _ in range(42)],
+        *[dict(duration_sec=11.0, route=R2) for _ in range(15)],
+        *[dict(duration_sec=11.0, route=R3) for _ in range(10)],
+    ]
+    _, cards8 = pool.allocation(rows, gpus=tuple(range(8)))
+    assert sorted(sum(cards8.values(), [])) == list(range(8))
+    assert len(cards8[R3]) == 2
+

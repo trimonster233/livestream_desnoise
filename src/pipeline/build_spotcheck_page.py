@@ -134,6 +134,9 @@ def build_spotcheck_page(run_dir: Path) -> Path:
                 cln_chips.append(chip(f"CAM++声纹 {num(sim, 3)}", "pass" if sim >= 0.35 else "filter"))
             if spk_q and spk_q.get("muted_islands"):
                 cln_chips.append(chip(f"CAM++静音非主播岛 {spk_q['muted_islands']}", "pass"))
+            if spk_q and spk_q.get("sub_muted_spans"):
+                spans_s = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in spk_q["sub_muted_spans"])
+                cln_chips.append(chip(f"CAM++滑窗切除 {spans_s}", "pass"))
             for al in (q.get("alerts") or []):
                 cln_chips.append(chip(f"告警:{al}", "filter"))
         else:
@@ -183,6 +186,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 
     sec = report["seconds"]
     is_key_mode = report.get("mode") == "key_cases_low_vram_v2"
+    n_gpus = len(report.get("physical_gpus") or [0, 1, 2, 3])
+    gpu_zh = {4: "四卡", 8: "八卡"}.get(n_gpus, f"{n_gpus}卡")
     total_dur = float(report.get("duration_sec", 1893.312))
     steady_x = total_dur / max(1e-6, float(sec["steady_compute"]))
     cold_x = total_dur / max(1e-6, float(sec["through_stitch"]))
@@ -203,8 +208,8 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         f'基于 5 条完整直播精选 <b>{total_segs} 条关键回归与代表段</b>（含 4 条问题回归 + 3 条低声纹风险段 + 全 6 类路由）→ '
         f'v2（修复 A–F + CAM++ 声纹过滤）保留 <b>{kept_segs} 段</b>、拦截 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>。'
         if is_key_mode else
-        f'5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ 4 卡自动分流保留 <b>{kept_segs} 段</b>、'
-        f'丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含 4 条回归案例与全部 6 类路由）。'
+        f'5 条完整直播（{total_segs} 段 / {num(total_dur / 60.0, 2)} 分钟）→ {n_gpus} 卡自动分流保留 <b>{kept_segs} 段</b>、'
+        f'丢弃 <b>{dropped_segs} 段 ({num(drop_pct, 1)}%)</b>；下方精选 <b>{len(segments)} 段</b>（含回归案例、异常告警段与全部 6 类路由）。'
     )
     payload = json.dumps({
         "segments": [{"segment_id": s["segment_id"], "route": s["route"],
@@ -213,9 +218,9 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>5 视频四卡分流清洗效果抽检工作台 (v2)</title><style>{CSS}</style></head><body><main>
+<title>5 视频{gpu_zh}分流清洗效果抽检工作台 (v2)</title><style>{CSS}</style></head><body><main>
 <header class="mast"><div class="crumb"><i class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></i>
-  四卡分流清洗 v2 <span>/</span> {'23 条关键用例复核' if is_key_mode else f'5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检'}</div>
+  {gpu_zh}分流清洗 v2 <span>/</span> {'23 条关键用例复核' if is_key_mode else f'5 完整视频（{num(total_dur / 60.0, 2)} 分钟）抽检'}</div>
   <div class="stats">
     {speed_chips}
     <b class="rec">漏音 {num(qall['raw']['cal_non_lip_leak']*100, 1)}% → {num(qall['clean']['cal_non_lip_leak']*100, 1)}%</b>

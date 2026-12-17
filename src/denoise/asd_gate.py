@@ -236,6 +236,7 @@ def apply_asd_soft_gate(
     fade_ms: float = DEFAULT_FADE_MS,
     floor_db: float | None = DEFAULT_FLOOR_DB,
     backtrack_max_frames: int = DEFAULT_BACKTRACK_MAX_FRAMES,
+    backtrack_right_max_frames: int | None = None,
     backtrack_floor_db: float = DEFAULT_BACKTRACK_FLOOR_DB,
     backtrack_drop_db: float = DEFAULT_BACKTRACK_DROP_DB,
     backtrack_score_guard: float = DEFAULT_BACKTRACK_SCORE_GUARD,
@@ -259,6 +260,7 @@ def apply_asd_soft_gate(
         keep_frames, backtrack_added = backtrack_speech_boundaries(
             keep_frames, visible, scores, valid_seed, db,
             max_left_frames=backtrack_max_frames,
+            max_right_frames=backtrack_right_max_frames,
             floor_db=backtrack_floor_db,
             drop_db=backtrack_drop_db,
             score_guard=backtrack_score_guard,

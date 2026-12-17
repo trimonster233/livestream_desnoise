@@ -155,6 +155,80 @@ def mute_rejected_islands(
     return out.astype(np.float32, copy=False)
 
 
+SLIDE_MIN_ISLAND_FRAMES = 60  # 2.4 s
+SLIDE_WIN_FRAMES = 30         # 1.2 s
+SLIDE_HOP_FRAMES = 10         # 0.4 s
+SLIDE_GOOD_PEAK_SIM = 0.40
+SLIDE_BAD_SIM = 0.30
+SLIDE_MIN_BAD_FRAMES = 25     # 1.0 s contiguous non-target vocal
+SLIDE_EDGE_QUIET_SIM = 0.36
+SLIDE_EDGE_QUIET_DROP_DB = 12.0
+
+
+def find_mixed_island_mute_spans(
+    frame_max_sim: np.ndarray,
+    frame_db: np.ndarray,
+    ref_med_db: float,
+    *,
+    min_good_peak: float = SLIDE_GOOD_PEAK_SIM,
+    bad_thr: float = SLIDE_BAD_SIM,
+    min_bad_frames: int = SLIDE_MIN_BAD_FRAMES,
+    edge_quiet_sim: float = SLIDE_EDGE_QUIET_SIM,
+    edge_quiet_drop_db: float = SLIDE_EDGE_QUIET_DROP_DB,
+) -> list[tuple[int, int]]:
+    """Find >=1.0s non-target vocal spans inside a long island that also contains target speech.
+
+    Solves seamlessly abutting singing-into-speech (e.g. live_0027, live_0029) where whole-island
+    energy segmentation merges singer + streamer into a single island.
+    """
+    length = len(frame_max_sim)
+    assert len(frame_db) == length, (length, len(frame_db))
+    if length < SLIDE_MIN_ISLAND_FRAMES or float(frame_max_sim.max()) < min_good_peak:
+        return []
+    bad = frame_max_sim < bad_thr
+    edges = np.flatnonzero(np.diff(bad, prepend=False, append=False)).reshape(-1, 2)
+    spans = []
+    for rs, re_ in edges:
+        rs, re_ = int(rs), int(re_)
+        if re_ - rs < min_bad_frames:
+            continue
+        if rs > 0 and bool((frame_max_sim[:rs] < edge_quiet_sim).all()) and (
+            float(np.median(frame_db[:rs])) < ref_med_db - edge_quiet_drop_db
+        ):
+            rs = 0
+        if re_ < length and bool((frame_max_sim[re_:] < edge_quiet_sim).all()) and (
+            float(np.median(frame_db[re_:])) < ref_med_db - edge_quiet_drop_db
+        ):
+            re_ = length
+        spans.append((rs, re_))
+    return spans
+
+
+def mute_frame_spans(
+    audio: np.ndarray,
+    sr: int,
+    mute_spans: list[tuple[int, int]],
+    *,
+    fps: int = FPS,
+    fade_ms: float = ISLAND_FADE_MS,
+) -> np.ndarray:
+    """Mute specific [start_frame, end_frame) spans using raised-cosine crossfades."""
+    if not mute_spans:
+        return audio.astype(np.float32, copy=True)
+    step = sr // fps
+    n_samples = audio.shape[0]
+    n_frames = math.ceil(n_samples / step)
+    keep_frames = np.ones(n_frames, dtype=np.bool_)
+    for s, e in mute_spans:
+        keep_frames[max(0, s):min(n_frames, e)] = False
+    if not keep_frames.any():
+        return np.zeros_like(audio, dtype=np.float32)
+    gain = smooth_mask_gain(keep_frames, n_samples, sr, fps=fps, fade_ms=fade_ms, floor_db=None)
+    out = audio * gain[:, None] if audio.ndim == 2 else audio * gain
+    assert out.shape == audio.shape and np.isfinite(out).all()
+    return out.astype(np.float32, copy=False)
+
+
 def normalize_asr_text(text: str) -> str:
     """Keep only CJK + ASCII alphanumeric characters for deterministic truncation diffing."""
     return re.sub(r'[^\u4e00-\u9fff0-9a-zA-Z]+', '', text or '').lower()
@@ -315,15 +389,19 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
         all_embs = _embed_waves(campp_model, all_waves)
         all_sims = (all_embs @ anchor).tolist() if len(all_embs) else []
 
+        # Precompute island-level rejections and batch sliding-window CAM++ for long kept islands.
+        seg_decisions = {}
+        slide_waves = []
+        slide_jobs = []  # (cid, isl_start, isl_end, win_starts_ends, slice_s, slice_e, db_slice)
+        slide_pk_thr = max(-65.0, ref_med_db - 28.0)
+
         for row in vrows:
             cid = row['segment_id']
-            path, wav, mono, _ = audio_map[cid]
+            _, _, mono, _ = audio_map[cid]
             isls = seg_islands[cid]
             s_idx, e_idx = wave_slices[cid]
             sims = all_sims[s_idx:e_idx]
-
-            rejected = []
-            island_records = []
+            rejected, island_records = [], []
             for isl, sim in zip(isls, sims, strict=True):
                 rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
                 rejected.append(rej)
@@ -333,20 +411,59 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                     med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
                     rejected=bool(rej), reason=reason,
                 ))
+            seg_decisions[cid] = (sims, rejected, island_records)
+
+            db_full = frame_rms_db(mono, SR)
+            for isl, rej in zip(isls, rejected, strict=True):
+                if rej or (isl['end_frame'] - isl['start_frame']) < SLIDE_MIN_ISLAND_FRAMES:
+                    continue
+                is0, is1 = isl['start_frame'], isl['end_frame']
+                starts = list(range(is0, max(is0 + 1, is1 - SLIDE_WIN_FRAMES + 1), SLIDE_HOP_FRAMES))
+                tail = max(is0, is1 - SLIDE_WIN_FRAMES)
+                if starts[-1] != tail:
+                    starts.append(tail)
+                w_bounds = []
+                w_s0 = len(slide_waves)
+                for ws in starts:
+                    we = min(is1, ws + SLIDE_WIN_FRAMES)
+                    if float(db_full[ws:we].max()) > slide_pk_thr:
+                        slide_waves.append(_island_wave_16k(mono, SR, dict(start_frame=ws, end_frame=we)))
+                        w_bounds.append((ws - is0, we - is0))
+                if w_bounds:
+                    slide_jobs.append((cid, is0, is1, w_bounds, w_s0, len(slide_waves), db_full[is0:is1]))
+
+        slide_sims = (_embed_waves(campp_model, slide_waves) @ anchor).tolist() if slide_waves else []
+        sub_mutes_by_seg = {row['segment_id']: [] for row in vrows}
+        for cid, is0, is1, w_bounds, w_s0, w_s1, db_slice in slide_jobs:
+            fmax = np.full(is1 - is0, -1.0, dtype=np.float32)
+            for (ls, le), s_val in zip(w_bounds, slide_sims[w_s0:w_s1], strict=True):
+                fmax[ls:le] = np.maximum(fmax[ls:le], s_val)
+            for rs, re_ in find_mixed_island_mute_spans(fmax, db_slice, ref_med_db):
+                sub_mutes_by_seg[cid].append((is0 + rs, is0 + re_))
+
+        for row in vrows:
+            cid = row['segment_id']
+            path, wav, mono, _ = audio_map[cid]
+            isls = seg_islands[cid]
+            sims, rejected, island_records = seg_decisions[cid]
+            sub_mutes = sub_mutes_by_seg[cid]
 
             muted_frames = sum(
                 isl['end_frame'] - isl['start_frame']
                 for isl, rej in zip(isls, rejected, strict=True) if rej
-            )
+            ) + sum(e - s for s, e in sub_mutes)
             total_frames = max(1, math.ceil(len(mono) / FRAME))
             t_write = monotonic()
             updated = wav if wav.shape[1] == 2 else mono
+            changed = any(rejected) or bool(sub_mutes)
             if any(rejected):
                 updated = mute_rejected_islands(updated, SR, isls, rejected)
+            if sub_mutes:
+                updated = mute_frame_spans(updated, SR, sub_mutes)
             has_signal = bool(updated.any())
             if not has_signal:
                 path.unlink(missing_ok=True)
-            elif any(rejected):
+            elif changed:
                 length = row['end_sample'] - row['start_sample']
                 assert validate_waveform(updated, SR, length / SR) == 0., cid
                 sf.write(path, updated, SR, subtype='PCM_16')
@@ -362,7 +479,8 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                 scan_thr_db=round(scan_thr_db, 2),
                 total_islands=len(isls),
                 muted_islands=int(sum(rejected)),
-                muted_ratio=round(muted_frames / total_frames, 6),
+                sub_muted_spans=[[round(s / FPS, 2), round(e / FPS, 2)] for s, e in sub_mutes],
+                muted_ratio=round(min(1.0, muted_frames / total_frames), 6),
                 pre_min_sim=round(min(sims), 4) if sims else None,
                 post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
                 post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,

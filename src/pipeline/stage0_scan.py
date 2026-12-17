@@ -26,8 +26,9 @@ ASD_HALO_FRAMES = max(asd.CONTEXT_SECONDS) * FPS
 PANES = {'target': None, 'upper': (320, 256, 320, 0), 'lower': (320, 256, 320, 256)}
 GATE = dict(high_score=0.5, low_score=-0.25, min_seed_frames=DEFAULT_MIN_SEED_FRAMES,
             collar_frames=6, fade_ms=80.0, floor_db=None)
-BACKTRACK_GATE = dict(GATE, backtrack_max_frames=30, backtrack_floor_db=-50.0,
-                      backtrack_drop_db=18.0, backtrack_score_guard=-1.5, backtrack_margin_frames=2)
+BACKTRACK_GATE = dict(GATE, backtrack_max_frames=30, backtrack_right_max_frames=25,
+                      backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
+                      backtrack_score_guard=-1.5, backtrack_margin_frames=2)
 
 
 def video_info(path):
@@ -38,7 +39,7 @@ def video_info(path):
     return stream['width'], stream['height'], int(stream['nb_frames'])
 
 
-def visual_jobs(rows):
+def visual_jobs(rows, *, gpus=phase1.GPUS):
     tasks = []
     for vid in VIDEOS:
         samples = next(row['total_samples'] for row in rows if row['video_id'] == vid)
@@ -53,7 +54,8 @@ def visual_jobs(rows):
                 tasks.append(dict(video_id=vid, pane=pane, start=start, end=min(count, start + BLOCK_FRAMES),
                                   count=count, samples=samples, width=width, height=height,
                                   name=f'{vid}_{pane}_{start}'))
-    groups = [[] for _ in range(VISUAL_WORKERS * len(phase1.GPUS))]
+    n_groups = min(len(tasks), VISUAL_WORKERS * len(gpus))
+    groups = [[] for _ in range(n_groups)]
     loads = [0] * len(groups)
 
     def cost(t):

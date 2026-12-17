@@ -28,12 +28,13 @@ from .router import KEEP, R0, R1, R2, R3, ROUTES, SINGING, route_segment
 from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, wav_path, video_path
 
 GPUS = (0, 1, 2, 3)
+ALL_GPUS = (0, 1, 2, 3, 4, 5, 6, 7)
 MASK = ','.join(map(str, GPUS))
 ENVS = dict(phase1.ENVS, **{R1: phase1.ENVS['tfgridnet'], R2: phase1.ENVS['flow'],
                             R3: phase1.ENVS['flow'], 'refine_asd': phase1.ENVS['visual']})
 SEED = phase1.SEED
 METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
-REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037')
+REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037', 'live_0027', 'live_0029', 's3_xinyi_0002')
 
 
 def write_rows(path, rows):
@@ -42,8 +43,16 @@ def write_rows(path, rows):
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
 
 
-def validate_gpu(gpu):
-    if type(gpu) is not int or gpu not in GPUS or os.environ.get('CUDA_VISIBLE_DEVICES') != str(gpu):
+def parse_gpus(spec: str) -> tuple[int, ...]:
+    vals = tuple(int(tok.strip()) for tok in spec.split(',') if tok.strip())
+    if not vals or len(vals) != len(set(vals)) or any(g not in ALL_GPUS for g in vals):
+        raise ValueError(f'Invalid --gpus specification: {spec!r}')
+    return vals
+
+
+def validate_gpu(gpu, allowed=None):
+    valid = GPUS if allowed is None else tuple(allowed)
+    if type(gpu) is not int or gpu not in valid or os.environ.get('CUDA_VISIBLE_DEVICES') != str(gpu):
         raise RuntimeError(f'Unsafe GPU assignment {gpu!r}, mask={os.environ.get("CUDA_VISIBLE_DEVICES")!r}')
 
 
@@ -113,7 +122,7 @@ def execute(kind, model, rows, out):
 def worker(path):
     job = phase1.read(path)
     kind, gpu, rows = job['kind'], job['gpu'], job['rows']
-    validate_gpu(gpu)
+    validate_gpu(gpu, allowed=job.get('gpus', GPUS))
     import torch
 
     assert torch.cuda.device_count() == 1 and 'ZW-M890P' in torch.cuda.get_device_name(0), gpu
@@ -151,13 +160,14 @@ def worker(path):
 
 class Resident:
     """One pinned process with an explicit ready barrier and a pipe for subsequent phases."""
-    def __init__(self, stack, out, index, kind, gpu, rows):
-        if type(gpu) is not int or gpu not in GPUS or os.environ['CUDA_VISIBLE_DEVICES'] != MASK:
+    def __init__(self, stack, out, index, kind, gpu, rows, gpus=GPUS):
+        mask = ','.join(map(str, gpus))
+        if type(gpu) is not int or gpu not in gpus or os.environ['CUDA_VISIBLE_DEVICES'] != mask:
             raise ValueError(f'Invalid plan for GPU {gpu!r}')
         self.kind = kind
         self.path = out / 'work' / f'{kind}-{index}.json'
         self.log = self.path.with_suffix('.log')
-        phase1.save(self.path, dict(kind=kind, gpu=gpu, rows=rows))
+        phase1.save(self.path, dict(kind=kind, gpu=gpu, rows=rows, gpus=list(gpus)))
         cache = str(self.path.with_suffix('.cache'))
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), PYTHONDONTWRITEBYTECODE='1',
                    PYTHONHASHSEED=str(SEED), OMP_NUM_THREADS='2', MKL_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1',
@@ -198,9 +208,9 @@ class Resident:
                 raise RuntimeError(f'{self.log}: exit {code}\n{self.log.read_text()[-2500:]}')
 
 
-def run_phase(stack, out, jobs, passthrough=None):
+def run_phase(stack, out, jobs, passthrough=None, *, gpus=GPUS):
     started = monotonic()
-    workers = [Resident(stack, out, i, *job) for i, job in enumerate(jobs)]
+    workers = [Resident(stack, out, i, *job, gpus=gpus) for i, job in enumerate(jobs)]
     for proc in workers:
         proc.wait_for('.ready')
     print(f'{len(workers)} workers ready after {monotonic() - started:.3f} s', flush=True)
@@ -368,10 +378,10 @@ def spotcheck(out, row):
                 video=f'{cid}/video.mp4', video_frames=frames, audio_samples=end - start, duration_diff_ms=0.)
 
 
-def make_pack(out, rows, audit=None):
+def make_pack(out, rows, audit=None, *, gpus=GPUS):
     folder = out / 'spotcheck_pack'
     folder.mkdir()
-    with ThreadPoolExecutor(max_workers=len(GPUS)) as executor:
+    with ThreadPoolExecutor(max_workers=len(gpus)) as executor:
         samples = list(executor.map(lambda r: spotcheck(out, r), choose_spots(rows, audit)))
     write_rows(folder / 'manifest.jsonl', samples)
     return dict(Counter(r['route'] for r in samples))
@@ -482,7 +492,7 @@ def timing(phase_a, phase_b, times, phase_refine=(), verify_rec=None):
     )
 
 
-def provenance(out):
+def provenance(out, gpus=GPUS):
     checkpoints = [ROOT / 'weights/r2_av' / name for name in ('sfd_face.pth', 'light_asd.model', 'av_mossformer2.pt')]
     checkpoints += [ROOT / 'weights/r2_audio' / name for name in (
         'flow_bsrnn.ckpt', 'last_best_checkpoint_m.pt', 'last_best_checkpoint_g.pt')]
@@ -494,7 +504,7 @@ def provenance(out):
     sources = [*Path(__file__).parent.glob('*.py'), Path(phase1.__file__), ROOT / 'src/denoise/asd_gate.py']
     files = [*inputs, *checkpoints, *sources, *[ROOT / 'outputs/manifest' / v / 'segments.jsonl' for v in VIDEOS]]
     return dict(host=socket.gethostname(), command=shlex.join(sys.orig_argv), git_commit=get_git_commit(ROOT),
-                output=str(out), seed=SEED, physical_gpus=GPUS,
+                output=str(out), seed=SEED, physical_gpus=tuple(gpus),
                 sha256={str(p): phase1.digest(p) for p in files},
                 config=dict(stride=scan.STRIDE, face_batch=scan.FACE_BATCH, visual_workers=scan.VISUAL_WORKERS,
                             asd_overlap=True, asd_stabilize_crops=True, asd_halo_frames=scan.ASD_HALO_FRAMES,
@@ -507,8 +517,11 @@ def provenance(out):
 
 def markdown(report):
     t, total = report['seconds'], report['duration_sec']
-    lines = ['# 四卡直播清洗实测', '',
-             f"{report['host']} · 物理 GPU 0–3 · 5 条 · {total:.3f} s · {report['segments']} 段。"
+    pg = tuple(report.get('physical_gpus', GPUS))
+    gpu_label = f'物理 GPU {pg[0]}–{pg[-1]}' if pg == tuple(range(pg[0], pg[-1] + 1)) else f'物理 GPU {",".join(map(str, pg))}'
+    title_prefix = {4: '四卡', 8: '八卡'}.get(len(pg), f'{len(pg)}卡')
+    lines = [f'# {title_prefix}直播清洗实测', '',
+             f"{report['host']} · {gpu_label} · 5 条 · {total:.3f} s · {report['segments']} 段。"
              f"保留 {report['kept']} 段，训练标记通过 {report['training']} 段，试听 {sum(report['spots'].values())} 段。", '',
              '## 墙钟时间', '']
     stages = [('稳态计算', 'steady_compute'), ('含冷启动至整轨落盘校验', 'through_stitch'),
@@ -587,7 +600,7 @@ def markdown(report):
     return '\n'.join(lines)
 
 
-def run(out):
+def run(out, gpus=GPUS):
     out.mkdir(exist_ok=False)
     work = out / 'work'
     work.mkdir()
@@ -598,12 +611,13 @@ def run(out):
         row['ordinal'] = ordinal
     times['segment'] = monotonic() - start
     duration = sum(r['end_sample'] - r['start_sample'] for r in rows) / SR
-    groups = scan.visual_jobs(rows)
-    jobs = [('visual', i % len(GPUS), group) for i, group in enumerate(groups)]
-    jobs += [('ced', 0, rows), ('sense', 1, rows), ('diarizen', 2, rows)]
-    print(f'{out}: {duration:.3f} s, {len(rows)} segments. Starting Stage 0.', flush=True)
+    groups = scan.visual_jobs(rows, gpus=gpus)
+    jobs = [('visual', gpus[i % len(gpus)], group) for i, group in enumerate(groups)]
+    jobs += [('ced', gpus[0], rows), ('sense', gpus[min(1, len(gpus) - 1)], rows),
+             ('diarizen', gpus[min(2, len(gpus) - 1)], rows)]
+    print(f'{out}: {duration:.3f} s, {len(rows)} segments, GPUs={gpus}. Starting Stage 0.', flush=True)
     with ExitStack() as stack:
-        phase_a, resident, times['scan_wall'] = run_phase(stack, out, jobs)
+        phase_a, resident, times['scan_wall'] = run_phase(stack, out, jobs, gpus=gpus)
         start = monotonic()
         scan.merge_visual(groups, out)
         times['merge'] = monotonic() - start
@@ -613,10 +627,10 @@ def run(out):
         times['route'] = monotonic() - start
         write_rows(out / 'stage0_routed.jsonl', routed)
         kept = [r for r in routed if r['route'] in KEEP]
-        weights, cards = pool.allocation(routed)
+        weights, cards = pool.allocation(routed, gpus=gpus)
         jobs = pool.worker_groups(kept, cards)
         print(Counter(r['route'] for r in routed), weights, cards, flush=True)
-        phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, [r for r in kept if r['route'] == R0])
+        phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, [r for r in kept if r['route'] == R0], gpus=gpus)
         completed_s2 = [entry for record in phase_b for entry in record['result']]
         assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed_s2)
 
@@ -625,10 +639,10 @@ def run(out):
         phase_refine = []
         refined_map = {}
         if r123:
-            refine_gpus = GPUS[:min(2, len(r123))]
+            refine_gpus = gpus[:min(len(gpus), len(r123))]
             shards = [r123[i::len(refine_gpus)] for i in range(len(refine_gpus))]
             refine_jobs = [('refine_asd', gpu, shard) for gpu, shard in zip(refine_gpus, shards, strict=True) if shard]
-            phase_refine, _, times['refine_wall'] = run_phase(stack, out, refine_jobs)
+            phase_refine, _, times['refine_wall'] = run_phase(stack, out, refine_jobs, gpus=gpus)
             for rec in phase_refine:
                 for entry in rec['result']:
                     refined_map[entry['segment_id']] = entry
@@ -666,6 +680,7 @@ def run(out):
             elif cid in speaker_map:
                 sp = speaker_map[cid]
                 updated['campp_muted_islands'] = sp['muted_islands']
+                updated['campp_sub_muted_spans'] = sp.get('sub_muted_spans') or []
                 updated['campp_muted_ratio'] = sp['muted_ratio']
                 updated['campp_post_min_sim'] = sp['post_min_sim']
                 if sp['all_muted']:
@@ -673,7 +688,7 @@ def run(out):
                     updated['keep_for_training'] = False
                     if 'speaker_mismatch_dropped' not in updated['flags']:
                         updated['flags'].append('speaker_mismatch_dropped')
-                elif sp['muted_islands'] > 0 and 'campp_partial_mute' not in updated['flags']:
+                elif (sp['muted_islands'] > 0 or sp.get('sub_muted_spans')) and 'campp_partial_mute' not in updated['flags']:
                     updated['flags'].append('campp_partial_mute')
             final_routed.append(updated)
         write_rows(out / 'final_routed.jsonl', final_routed)
@@ -703,7 +718,7 @@ def run(out):
         write_rows(out / 'quality_audit.jsonl', audit)
         times['audit'] = monotonic() - start
         start = monotonic()
-        spots = make_pack(out, final_routed, audit)
+        spots = make_pack(out, final_routed, audit, gpus=gpus)
         times['pack'] = monotonic() - start
         start = monotonic()
         historical = history_rows()
@@ -727,7 +742,7 @@ def run(out):
     workers = [{k: v for k, v in record.items() if k != 'result'}
                for record in [*phase_a, *phase_b, *phase_refine, verify_rec, audit_model, audit_asr_rec, history_model]]
     alerts = summarize_alerts(audit)
-    report = dict(provenance(out), duration_sec=duration, segments=len(rows), kept=len(final_kept), workers=workers,
+    report = dict(provenance(out, gpus), duration_sec=duration, segments=len(rows), kept=len(final_kept), workers=workers,
                   training=sum(r['keep_for_training'] for r in final_kept), routes=distribution(final_routed),
                   stage0_routes=distribution(routed), tracks=tracks,
                   card_seconds=weights, cards=cards, quality=summarize_audit(audit), alerts=alerts,
@@ -743,8 +758,12 @@ if __name__ == '__main__':
     if 'ALL5_JOB' in os.environ:
         worker(Path(os.environ['ALL5_JOB']))
     else:
-        if os.environ.setdefault('CUDA_VISIBLE_DEVICES', MASK) != MASK:
-            raise RuntimeError(f'Expected CUDA_VISIBLE_DEVICES={MASK}')
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--run-name', type=identifier, default='all5')
-        run(phase1.OUT / parser.parse_args().run_name)
+        parser.add_argument('--gpus', default=MASK, help='Comma-separated physical GPUs, e.g. 0,1,2,3 or 0,1,2,3,4,5,6,7')
+        args = parser.parse_args()
+        gpus = parse_gpus(args.gpus)
+        expected_mask = ','.join(map(str, gpus))
+        if os.environ.setdefault('CUDA_VISIBLE_DEVICES', expected_mask) != expected_mask:
+            raise RuntimeError(f'Expected CUDA_VISIBLE_DEVICES={expected_mask}')
+        run(phase1.OUT / args.run_name, gpus=gpus)

@@ -26,17 +26,19 @@ OVERLAP = OVERLAP_SEC * SR
 HOP = WINDOW - OVERLAP
 
 
-def allocation(rows):
+def allocation(rows, *, gpus=phase1.GPUS):
     seconds = {key: sum(r['duration_sec'] for r in rows if r['route'] == key) / speed
                for key, speed in SPEED.items()}
     cards = {key: [] for key in SPEED}
     active = [key for key in SPEED if seconds[key]]
-    free = list(phase1.GPUS)
+    free = list(gpus)
+    max_r3 = max(1, len(gpus) // 4)
     for key in active:
-        cards[key].append(free.pop(0))
+        if free:
+            cards[key].append(free.pop(0))
     while free and active:
-        # Keep a dedicated H3 card. Divide remaining cards by projected finish time.
-        eligible = [k for k in active if k != R3] or active
+        # Cap R3 cards (1 on 4-GPU, 2 on 8-GPU) and divide remaining cards by projected finish time.
+        eligible = [k for k in active if k != R3 or len(cards[R3]) < max_r3] or active
         key = max(eligible, key=lambda k: seconds[k] / len(cards[k]))
         cards[key].append(free.pop(0))
     return seconds, cards
