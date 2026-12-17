@@ -120,7 +120,7 @@ def write_training_manifest(run_dir) -> Path:
             end_sec=row['end_sec'],
             duration_sec=row['duration_sec'],
             route=row['route'],
-            content_type=row.get('content_type') or (
+            content_type=(
                 'singing' if row['route'] == 'R4_SINGING_VOCAL'
                 else ('drop' if str(row['route']).startswith('R_DROP') else 'speech')
             ),
