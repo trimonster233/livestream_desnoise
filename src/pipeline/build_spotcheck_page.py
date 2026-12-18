@@ -70,12 +70,14 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         q = qa.get(row["segment_id"])
         is_drop = row["route"].startswith("R_DROP")
         verdict = classify_segment_quality(row, q)
+        seg_raw_gain = max(-12.0, min(24.0, float(row.get("raw_gain_db", raw_gain))))
+        seg_cln_gain = 0.0 if is_drop else max(-12.0, min(24.0, float(row.get("clean_gain_db", cln_gain))))
         segments.append({
             **row,
             "qa": q,
             "verdict": verdict,
-            "raw_gain_db": raw_gain,
-            "clean_gain_db": 0.0 if is_drop else cln_gain,
+            "raw_gain_db": seg_raw_gain,
+            "clean_gain_db": seg_cln_gain,
         })
 
     # Order segments by tier (review first? No, clean -> review -> drop, or route order cleanly)
@@ -85,9 +87,11 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 
     by_tier = defaultdict(list)
     by_route = defaultdict(list)
+    by_video = defaultdict(list)
     for s in segments:
         by_tier[s["verdict"]["training_tier"]].append(s)
         by_route[s["route"]].append(s)
+        by_video[s["video_id"]].append(s)
 
     tabs, jumps = [], []
     for tier_key in ("clean", "review", "drop"):
@@ -102,6 +106,10 @@ def build_spotcheck_page(run_dir: Path) -> Path:
         tabs.append(f'<button type="button" data-filter="{h(rt)}" aria-pressed="false">{h(rt.split("_")[0] if not rt.startswith("R_DROP") else rt)} ({len(grp)})</button>')
         links = " ".join(f'<a href="#seg-{h(s["segment_id"])}">{h(s["segment_id"])}</a>' for s in grp)
         jumps.append(f'<tr><th scope="row"><span class="chip {cls}">{h(title)}</span></th><td>{links}</td><td>{len(grp)}</td></tr>')
+    video_tabs = []
+    if len(by_video) > 1:
+        for vid in sorted(by_video):
+            video_tabs.append(f'<button type="button" data-video-filter="{h(vid)}" aria-pressed="false">{h(vid)} ({len(by_video[vid])})</button>')
 
     cards_html = []
     for s in segments:
@@ -188,7 +196,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             clean_text_html = f'<p class="raw-text"><span>清洗后 SenseVoice</span> {h(q["asr"].get("sv_clean_text") or "（空）")}</p>'
 
         cards_html.append(f"""
-        <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}" data-tier="{tier}">
+        <article id="seg-{sid}" data-segment="{sid}" data-route="{h(rt)}" data-tier="{tier}" data-video="{h(s['video_id'])}">
           <header class="segment-head with-video">
             <div>
               <div class="section-heading">
@@ -279,6 +287,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
 </section>
 <section class="controls">
   <nav><button type="button" data-filter="" aria-pressed="true">全部 ({len(segments)})</button>{''.join(tabs)}</nav>
+  {f'<nav class="video-nav"><small style="color:var(--muted)">按视频筛选：</small>' + ''.join(video_tabs) + '</nav>' if video_tabs else ''}
   <div class="switches">
     <label><input id="norm" type="checkbox" checked>按活跃语音等响度校准 <small>−24 dBFS（静音丢弃段不放大）</small></label>
     <label><input id="sync" type="checkbox" checked>Raw / Clean 同刻无缝切换</label>
@@ -329,7 +338,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}caption{text-align:left
 th,td{text-align:left;padding:5px 4px;border-top:1px solid var(--line)}thead th{font-size:11px;color:var(--muted);font-weight:500}
 td:last-child,th:last-child{text-align:right}td a{font:12px var(--mono);color:var(--mint);display:inline-block;padding:2px 4px}
 .controls,article{border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.controls{padding:14px 18px;margin-bottom:20px}.controls nav{border-bottom:1px solid var(--line);padding-bottom:10px}
+.controls{padding:14px 18px;margin-bottom:20px}.controls nav{border-bottom:1px solid var(--line);padding-bottom:10px}.controls nav.video-nav{padding-top:10px}
 nav button{font:12.5px/1.5 var(--mono)}.switches{padding-top:10px;gap:10px 16px;font-size:13px}
 .switches>small{margin-left:auto;color:var(--muted)}kbd{font:12px var(--mono);padding:2px 5px;border:1px solid var(--line);border-radius:4px;background:#232b2c}
 input[type=checkbox]{accent-color:var(--mint);width:16px;height:16px;margin:0}label:has(input){display:inline-flex;align-items:center;gap:7px;cursor:pointer}
@@ -482,23 +491,27 @@ videoSync.addEventListener('change', () => {
   else startVideo(active);
 });
 
-const filterBtns = Array.from(document.querySelectorAll('[data-filter],[data-tier-filter]'));
+const filterBtns = Array.from(document.querySelectorAll('[data-filter],[data-tier-filter],[data-video-filter]'));
 function applyFilter(mode, val) {
   for (const c of cards) {
     if (!val) c.hidden = false;
     else if (mode === 'tier') c.hidden = c.dataset.tier !== val;
+    else if (mode === 'video') c.hidden = c.dataset.video !== val;
     else c.hidden = c.dataset.route !== val;
   }
   if (active && clips.get(active).card.hidden) { active.pause(); pauseVideo(clips.get(active)); active = null; }
   if (activeCard?.hidden) activeCard = cards.find(c => !c.hidden);
   for (const t of filterBtns) {
-    const match = mode === 'tier' ? t.dataset.tierFilter === val : (t.dataset.filter !== undefined && t.dataset.filter === val);
+    const match = mode === 'tier' ? t.dataset.tierFilter === val
+      : (mode === 'video' ? t.dataset.videoFilter === val
+      : (t.dataset.filter !== undefined && t.dataset.filter === val));
     t.setAttribute('aria-pressed', String(match));
   }
 }
 for (const tab of filterBtns) {
   tab.onclick = () => {
     if (tab.dataset.tierFilter !== undefined) applyFilter('tier', tab.dataset.tierFilter);
+    else if (tab.dataset.videoFilter !== undefined) applyFilter('video', tab.dataset.videoFilter);
     else applyFilter('route', tab.dataset.filter);
   };
 }
