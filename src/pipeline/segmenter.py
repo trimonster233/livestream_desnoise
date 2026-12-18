@@ -23,9 +23,9 @@ MIN_SAMPLES, MAX_SAMPLES = 8 * SR, 14 * SR
 TARGET_SEC, SEARCH_SEC, PAUSE_MS = 11.5, 1.8, 160
 ASD_MERGE_GAP_FRAMES = 38    # 1.52 s: bridge natural clause pauses while splitting >1.5 s BGM gaps
 ASD_PAD_PRE_FRAMES = 25      # 1.00 s (+0.24 s mask collar): protect heavy-BGM speech onsets from raw-ASD lag
-ASD_PAD_POST_FRAMES = 8      # 0.32 s (+0.24 s mask collar = 0.56 s post-buffer)
-ASD_MAX_FRAMES = 14 * FPS    # 14.0 s max segment duration
-ASD_MIN_SPLIT_FRAMES = 8 * FPS
+ASD_PAD_POST_FRAMES = 25     # 1.00 s (+0.24 s mask collar): preserve sustained singing tails for Stage 2b backtrack
+ASD_MAX_FRAMES = 30 * FPS    # 30.0 s max segment duration (95.5% of natural runs stay unsplit; safe for SenseVoice/R3)
+ASD_MIN_SPLIT_FRAMES = 15 * FPS
 ASD_TAIL_MIN_FRAMES = 4 * FPS
 
 

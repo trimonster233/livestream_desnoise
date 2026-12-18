@@ -12,6 +12,7 @@ from src.denoise.asd_gate import (
     apply_asd_soft_gate,
     backtrack_speech_boundaries,
     frame_rms_db,
+    smooth_mask_gain,
     stabilize_crops,
 )
 from src.pipeline.router import R0, R1, R2, R3, R4, SINGING, route_segment
@@ -420,13 +421,18 @@ def test_split_timeline_from_asd_utterance_aligned():
     assert any(not r["is_visual_active"] and r["start_sec"] == 0.0 and r["end_sec"] >= 8.0 for r in inactive)
     assert len(inactive) >= 2
 
-    # Long continuous 22 s speech run splits cleanly <= 14 s at ASD valley
-    n2 = 550
+    # Long continuous 45 s speech run splits cleanly <= 30 s at ASD valley in [15 s, 30 s]
+    n2 = 45 * FPS
     vis2 = np.ones(n2, dtype=np.bool_)
     sc2 = np.full(n2, 2.5, dtype=np.float32)
-    sc2[260:265] = 0.6
+    sc2[22 * FPS:22 * FPS + 5] = 0.6
     rows2 = split_timeline_from_asd(vis2, sc2, n2 * FRAME, "long_vid")
-    assert all(r["duration_sec"] <= 14.0 + 1e-6 for r in rows2)
+    assert all(r["duration_sec"] <= 30.0 + 1e-6 for r in rows2)
     assert len([r for r in rows2 if r["is_visual_active"]]) == 2
-    assert 10.0 <= rows2[0]["end_sec"] <= 11.0
+    assert 21.5 <= rows2[0]["end_sec"] <= 22.5
+
+    # smooth_mask_gain edge-pads active boundaries so adjacent kept segments stitch with unity gain (no -6 dB dip)
+    mask_all_true = np.ones(25, dtype=np.bool_)
+    gain = smooth_mask_gain(mask_all_true, 25 * FRAME, SR, fade_ms=80.0, floor_db=None)
+    np.testing.assert_allclose(gain, 1.0, atol=1e-6)
 

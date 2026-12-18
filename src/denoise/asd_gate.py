@@ -156,7 +156,9 @@ def smooth_mask_gain(
         win = np.hanning(fade_samples + 2)[1:-1].astype(np.float32)
         win /= win.sum()
         offset = fade_samples // 2
-        smooth = np.convolve(sample_mask, win, mode="full")[offset:offset + n_samples].clip(0.0, 1.0)
+        # Edge-pad so active segment boundaries stay at unity gain without a -6 dB stitch seam dip.
+        padded = np.pad(sample_mask, (offset, offset), mode="edge")
+        smooth = np.convolve(padded, win, mode="valid").clip(0.0, 1.0)
     else:
         smooth = sample_mask
     floor_gain = 0.0 if floor_db is None else float(10.0 ** (floor_db / 20.0))

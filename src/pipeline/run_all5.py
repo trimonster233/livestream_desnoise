@@ -39,8 +39,9 @@ REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037', 'live_
 REGRESSION_POINTS = (
     ('live', 150.0), ('live', 272.0), ('live', 358.0), ('live', 435.0),
     ('s3_xinyi', 28.0), ('s3_xinyi', 422.0),
-    ('s5_sing', 210.0), ('s5_sing', 392.0), ('s5_sing', 403.0), ('s5_sing', 548.0),
+    ('s5_sing', 210.0), ('s5_sing', 255.0), ('s5_sing', 388.4), ('s5_sing', 392.0), ('s5_sing', 403.0), ('s5_sing', 548.0),
 )
+STITCH_CROSSFADE_HALF = round(0.0075 * SR)  # 7.5 ms each side = 15 ms equal-sum raised-cosine seam crossfade
 INACTIVE_AUDIO_DEFAULTS = dict(
     ced_music=0., ced_music_max=0., ced_instrument=0., ced_instrument_max=0.,
     ced_singing=0., ced_singing_max=0., ced_speech=0., ced_speech_max=0.,
@@ -285,6 +286,35 @@ def combine(rows, out, features, videos=None):
     return result
 
 
+def _crossfade_seam(track: np.ndarray, prev_row: dict, curr_row: dict, out: Path, half: int = STITCH_CROSSFADE_HALF) -> bool:
+    """Blend a 15 ms KEEP-to-KEEP seam using denoised ungated overlap context (zero energy dip, zero drop leak)."""
+    if prev_row['route'] not in KEEP or curr_row['route'] not in KEEP:
+        return False
+    cut = curr_row['start_sample']
+    assert prev_row['end_sample'] == cut, (prev_row['segment_id'], curr_row['segment_id'])
+    h = min(half, cut - prev_row['start_sample'], curr_row['end_sample'] - cut)
+    if h < 16 or not track[cut - h:cut].any() or not track[cut:cut + h].any():
+        return False
+    if prev_row['route'] == R0 or curr_row['route'] == R0:
+        return False
+    prev_ug, curr_ug = pool.ungated_path(out, prev_row), pool.ungated_path(out, curr_row)
+    if not (prev_ug.is_file() and curr_ug.is_file()):
+        return False
+    p_lo, p_hi = pool.context_bounds(prev_row)
+    c_lo, c_hi = pool.context_bounds(curr_row)
+    if cut + h > p_hi or cut - h < c_lo:
+        return False
+    prev_ext = read_span(prev_ug, cut - p_lo, cut + h - p_lo, 1)
+    curr_ext = read_span(curr_ug, cut - h - c_lo, cut - c_lo, 1)
+    w = (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, 2 * h, dtype=np.float32))))[:, None]
+    left = w[:h] * track[cut - h:cut] + (1.0 - w[:h]) * curr_ext
+    right = w[h:] * prev_ext + (1.0 - w[h:]) * track[cut:cut + h]
+    assert np.isfinite(left).all() and np.isfinite(right).all()
+    track[cut - h:cut] = np.clip(left, -1.0, 1.0)
+    track[cut:cut + h] = np.clip(right, -1.0, 1.0)
+    return True
+
+
 def stitch(out, rows, videos=None):
     folder = out / 'stitched'
     folder.mkdir()
@@ -293,7 +323,7 @@ def stitch(out, rows, videos=None):
     for vid in vids:
         subset = [r for r in rows if r['video_id'] == vid]
         total = sf.info(wav_path(vid)).frames
-        track = np.zeros((total, 2), dtype=np.int16)
+        track = np.zeros((total, 2), dtype=np.float32)
         pos = 0
         for row in subset:
             start, end = row['start_sample'], row['end_sample']
@@ -301,19 +331,26 @@ def stitch(out, rows, videos=None):
             pos = end
             if row['route'] in KEEP:
                 path = pool.clean_path(out, row)
-                audio, rate = sf.read(path, dtype='int16', always_2d=True)
+                audio, rate = sf.read(path, dtype='float32', always_2d=True)
                 assert rate == SR and audio.shape == (end - start, 2 if row['route'] == R0 else 1), (path, audio.shape)
                 track[start:end] = audio
         assert pos == total, (vid, pos, total)
+        crossfaded = 0
+        for prev_row, curr_row in zip(subset, subset[1:]):
+            if _crossfade_seam(track, prev_row, curr_row, out):
+                crossfaded += 1
         path = folder / f'{vid}_clean.wav'
         sf.write(path, track, SR, subtype='PCM_16')
         actual, rate = sf.read(path, dtype='int16', always_2d=True)
-        assert rate == SR and np.array_equal(track, actual) and np.isfinite(actual).all(), path
+        actual_f32, _ = sf.read(path, dtype='float32', always_2d=True)
+        assert rate == SR and actual.shape == track.shape and np.isfinite(actual_f32).all(), path
+        assert float(np.max(np.abs(track - actual_f32))) <= 1.0 / 32767.0 + 1e-5, path
         for row in subset:
             if row['route'] not in KEEP:
                 assert not actual[row['start_sample']:row['end_sample']].any(), row['segment_id']
         results[vid] = dict(samples=total, duration_sec=total / SR, duration_diff_ms=0.,
-                            sha256=phase1.digest(path), drop_nonzero_samples=0)
+                            drop_nonzero_samples=0, crossfaded_seams=crossfaded,
+                            sha256=phase1.digest(path))
     return results
 
 
@@ -384,7 +421,8 @@ def choose_spots(rows, audit=None):
                 chosen.append(pick)
                 seen.add(pick['segment_id'])
 
-    # Surface up to 4 additional worst alerted segments so defects are never hidden.
+    # Surface up to 6 additional worst alerted segments so defects are never hidden.
+    max_total = 32 if len({r['video_id'] for r in rows}) >= 6 else 26
     if audit:
         alerted = [a for a in audit if a.get('alerts')]
         alerted.sort(key=lambda a: (
@@ -397,7 +435,7 @@ def choose_spots(rows, audit=None):
         added_alerts = 0
         for a in alerted:
             cid = a['segment_id']
-            if cid in by_id and cid not in seen and added_alerts < 4 and len(chosen) < 26:
+            if cid in by_id and cid not in seen and added_alerts < 6 and len(chosen) < max_total:
                 chosen.append(by_id[cid])
                 seen.add(cid)
                 added_alerts += 1
@@ -422,11 +460,87 @@ def spotcheck(out, row):
     video = dest / 'video.mp4'
     subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-n', '-threads', '2', '-ss', str(start / SR),
                     '-i', str(video_path(vid)), '-map', '0:v:0', '-an', '-frames:v', str(frames), '-c:v', 'libx264',
-                    '-threads', '2', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+                    '-threads', '2', '-preset', 'fast', '-crf', '26', '-pix_fmt', 'yuv420p',
                     '-movflags', '+faststart', str(video)], check=True)
     assert scan.video_info(video)[2] == frames, (video, frames)
     return dict(row, raw=f'{cid}/raw.flac', routed_clean=f'{cid}/routed_clean.flac',
                 video=f'{cid}/video.mp4', video_frames=frames, audio_samples=end - start, duration_diff_ms=0.)
+
+
+def _compress_full_video(out: Path, vid: str, manifest_rows: list[dict]) -> dict:
+    dest = out / 'spotcheck_pack' / 'full_media' / vid
+    dest.mkdir(parents=True, exist_ok=True)
+    src_mp4 = video_path(vid)
+    w, h, n_frames = scan.video_info(src_mp4)
+    vf = "scale='min(360,iw)':-2" if w >= h else "scale=-2:'min(420,ih)'"
+    out_mp4 = dest / 'video.mp4'
+    subprocess.run([
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-threads', '2',
+        '-i', str(src_mp4), '-map', '0:v:0', '-an', '-vf', vf,
+        '-c:v', 'libx264', '-threads', '2', '-preset', 'slow', '-crf', '32', '-g', '50',
+        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(out_mp4),
+    ], check=True)
+    out_w, out_h, out_frames = scan.video_info(out_mp4)
+    assert out_frames == n_frames, (vid, out_frames, n_frames)
+
+    out_raw = dest / 'raw.m4a'
+    subprocess.run([
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(wav_path(vid)),
+        '-vn', '-c:a', 'aac', '-b:a', '96k', '-ar', str(SR), '-movflags', '+faststart', str(out_raw),
+    ], check=True)
+
+    out_cln = dest / 'clean.m4a'
+    subprocess.run([
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(out / 'stitched' / f'{vid}_clean.wav'),
+        '-vn', '-ac', '1', '-c:a', 'aac', '-b:a', '64k', '-ar', str(SR), '-movflags', '+faststart', str(out_cln),
+    ], check=True)
+
+    total_samples = sf.info(wav_path(vid)).frames
+    dur_sec = total_samples / SR
+    timeline = [
+        dict(
+            segment_id=r['segment_id'],
+            start_sec=round(float(r['start_sec']), 3),
+            end_sec=round(float(r['end_sec']), 3),
+            duration_sec=round(float(r['duration_sec']), 3),
+            route=r['route'],
+            content_type=r['content_type'],
+            training_tier=r['training_tier'],
+            tier_label_zh=r['tier_label_zh'],
+            hard_issues=r.get('hard_issues') or [],
+            hard_issues_zh=r.get('hard_issues_zh') or [],
+            info_notes_zh=r.get('info_notes_zh') or [],
+            sv_raw_text=r.get('sv_raw_text') or '',
+            sv_clean_text=r.get('sv_clean_text') or '',
+        )
+        for r in manifest_rows
+    ]
+    return dict(
+        video_id=vid,
+        duration_sec=round(dur_sec, 3),
+        width=out_w,
+        height=out_h,
+        video=f'full_media/{vid}/video.mp4',
+        raw=f'full_media/{vid}/raw.m4a',
+        clean=f'full_media/{vid}/clean.m4a',
+        video_bytes=out_mp4.stat().st_size,
+        raw_bytes=out_raw.stat().st_size,
+        clean_bytes=out_cln.stat().st_size,
+        segments=timeline,
+    )
+
+
+def make_full_media(out: Path, videos: tuple[str, ...], *, gpus=GPUS) -> list[dict]:
+    manifest_rows = read_rows(out / 'training_manifest.jsonl')
+    by_vid = {}
+    for r in manifest_rows:
+        by_vid.setdefault(r['video_id'], []).append(r)
+    with ThreadPoolExecutor(max_workers=min(len(videos), len(gpus))) as executor:
+        items = list(executor.map(lambda v: _compress_full_video(out, v, by_vid.get(v, [])), videos))
+    (out / 'spotcheck_pack' / 'full_videos.json').write_text(
+        json.dumps(items, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8'
+    )
+    return items
 
 
 def make_pack(out, rows, audit=None, *, gpus=GPUS):
@@ -847,14 +961,15 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         times['audit'] = monotonic() - start
         start = monotonic()
         spots = make_pack(out, final_routed, audit, gpus=gpus)
+        make_full_media(out, videos, gpus=gpus)
         times['pack'] = monotonic() - start
         start = monotonic()
-        if videos == VIDEOS and 'diarizen' in resident:
+        if set(VIDEOS).issubset(videos) and 'diarizen' in resident:
             historical = history_rows()
             phase1.save(work / 'history_rows.json', historical)
             resident['diarizen'].send('history')
             history_model = resident['diarizen'].receive('history')
-            replay = combine(historical, out, [history_model['result']], videos=videos)
+            replay = combine(historical, out, [history_model['result']], videos=VIDEOS)
             write_rows(work / 'history_routed.jsonl', replay)
             history = history_metrics(replay)
         else:
