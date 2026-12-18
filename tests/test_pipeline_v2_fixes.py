@@ -436,3 +436,45 @@ def test_split_timeline_from_asd_utterance_aligned():
     gain = smooth_mask_gain(mask_all_true, 25 * FRAME, SR, fade_ms=80.0, floor_db=None)
     np.testing.assert_allclose(gain, 1.0, atol=1e-6)
 
+
+def test_build_spotcheck_page_with_full_videos_timeline(tmp_path):
+    import json
+    from src.pipeline.build_spotcheck_page import build_spotcheck_page
+
+    pack = tmp_path / "spotcheck_pack"
+    (pack / "seg_0001").mkdir(parents=True)
+    (pack / "full_media" / "demo").mkdir(parents=True)
+    for rel in ("seg_0001/video.mp4", "seg_0001/raw.flac", "seg_0001/routed_clean.flac",
+                "full_media/demo/video.mp4", "full_media/demo/raw.m4a", "full_media/demo/clean.m4a"):
+        (pack / rel).write_bytes(b"ok")
+    (tmp_path / "pipeline_report.json").write_text(json.dumps({
+        "seconds": {"steady_compute": 10.0, "through_stitch": 12.0},
+        "physical_gpus": [0], "duration_sec": 30.0, "segments": 3, "kept": 2,
+        "tracks": {"demo": {}}, "calibration": {"raw": {"gain_db": 0.0}, "clean": {"gain_db": 0.0}},
+    }), encoding="utf-8")
+    (pack / "manifest.jsonl").write_text(json.dumps({
+        "video_id": "demo", "segment_id": "seg_0001", "start_sec": 0.0, "end_sec": 10.0, "duration_sec": 10.0,
+        "route": R1, "keep_for_training": True, "flags": [], "valid_seed_ratio": 0.8, "asd_gate_open_ratio": 0.9,
+        "visual_overlap_ratio": 0.0, "ced_music": 0.1, "ced_speech": 0.8, "sv_text": "你好",
+        "video": "seg_0001/video.mp4", "raw": "seg_0001/raw.flac", "routed_clean": "seg_0001/routed_clean.flac",
+    }) + "\n", encoding="utf-8")
+    (pack / "full_videos.json").write_text(json.dumps([{
+        "video_id": "demo", "duration_sec": 30.0, "width": 360, "height": 202,
+        "video": "full_media/demo/video.mp4", "raw": "full_media/demo/raw.m4a", "clean": "full_media/demo/clean.m4a",
+        "video_bytes": 1000, "raw_bytes": 1000, "clean_bytes": 500,
+        "segments": [
+            {"segment_id": "seg_0001", "start_sec": 0.0, "end_sec": 10.0, "duration_sec": 10.0, "route": R1,
+             "content_type": "speech", "training_tier": "clean", "tier_label_zh": "✅ 可直接训练",
+             "hard_issues": [], "hard_issues_zh": [], "info_notes_zh": [], "sv_raw_text": "你好", "sv_clean_text": "你好"},
+            {"segment_id": "seg_0002", "start_sec": 10.0, "end_sec": 20.0, "duration_sec": 10.0, "route": R2,
+             "content_type": "speech", "training_tier": "review", "tier_label_zh": "⚠️ 异常·建议过滤",
+             "hard_issues": ["low_speaker_sim"], "hard_issues_zh": ["声纹偏低"], "info_notes_zh": [], "sv_raw_text": "", "sv_clean_text": ""},
+            {"segment_id": "seg_0003", "start_sec": 20.0, "end_sec": 30.0, "duration_sec": 10.0, "route": SINGING,
+             "content_type": "drop", "training_tier": "drop", "tier_label_zh": "❌ 已自动剔除",
+             "hard_issues": [], "hard_issues_zh": ["纯唱歌或纯BGM"], "info_notes_zh": [], "sv_raw_text": "", "sv_clean_text": ""},
+        ],
+    }]), encoding="utf-8")
+    page = build_spotcheck_page(tmp_path)
+    html = page.read_text(encoding="utf-8")
+    assert "full-video-workbench" in html and "fv-timeline" in html and "full_media/demo/video.mp4" in html
+

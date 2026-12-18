@@ -58,6 +58,7 @@ def build_spotcheck_page(run_dir: Path) -> Path:
     raw_gain = max(-12.0, min(24.0, float(raw_gain)))
     cln_gain = max(-12.0, min(24.0, float(cln_gain)))
 
+    root = pack.resolve()
     # Optional full-video compressed media + complete color-coded timeline
     full_videos = []
     fv_path = pack / "full_videos.json"
@@ -71,7 +72,6 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             full_videos.append(fv)
 
     # Validate media files inside pack root
-    root = pack.resolve()
     segments = []
     for row in manifest:
         for key, suf in (("video", ".mp4"), ("raw", ".flac"), ("routed_clean", ".flac")):
