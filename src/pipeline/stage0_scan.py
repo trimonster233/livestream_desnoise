@@ -421,7 +421,10 @@ def audit_listeners(models, rows, out):
     result = {}
     for row, wave, scores in zip(rows, waves, clean, strict=True):
         cid = row['segment_id']
-        pair = {'raw': {k: v for k, v in row.items() if k.startswith('ced_')}, 'clean': scores}
+        pair = {
+            'raw': {k: v for k, v in row.items() if k.startswith('ced_') and not k.endswith('_windows')},
+            'clean': {k: v for k, v in scores.items() if not k.endswith('_windows')},
+        }
         for key, audio in [('raw', clip16(row)), ('clean', wave)]:
             quality, = models['aesthetic'].forward([{'path': torch.from_numpy(audio)[None],
                                                      'sample_rate': EVAL_16K_SR}])
