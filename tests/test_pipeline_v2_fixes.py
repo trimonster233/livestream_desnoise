@@ -15,6 +15,7 @@ from src.denoise.asd_gate import (
     stabilize_crops,
 )
 from src.pipeline.router import R0, R1, R2, R3, R4, SINGING, route_segment
+from src.pipeline.segmenter import FRAME, SR, split_timeline_from_asd
 from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
@@ -320,4 +321,45 @@ def test_r4_live_singing_routing_and_audit():
         gpus=tuple(range(8)),
     )
     assert len(cards[R4]) >= 1 and sorted(sum(cards.values(), [])) == list(range(8))
+
+    # diar_spk == 0 (live_0039 weak BGM profile) must NEVER route to R4 even if valid_seed_ratio >= 0.35
+    r_39 = route_segment(dict(base, segment_id="live_0039", valid_seed_ratio=0.48, asd_score_mean=0.11,
+                              ced_speech=0.13, ced_music=0.13, ced_singing=0.008, diarizen_est_speakers=0))
+    assert r_39["route"] == SINGING and not r_39["keep_for_training"]
+
+
+def test_split_timeline_from_asd_utterance_aligned():
+    # 20 s video (500 frames): 10 s closed-mouth BGM, 3.4 s speech (frames 250..335),
+    # 0.8 s short breath pause (335..355 -> merged!), 2.0 s speech (355..405), 3.8 s silence
+    n_frames = 500
+    total_samples = n_frames * FRAME + 512  # non-multiple of FRAME to verify sample-exact tail
+    vis = np.ones(n_frames + 1, dtype=np.bool_)
+    sc = np.full(n_frames + 1, -2.5, dtype=np.float32)
+    sc[250:335] = 3.5
+    sc[355:405] = 2.8
+    # Camera-off blackout at frames 40..80 with zero valid_seed must remain inactive!
+    vis[40:80] = False
+    sc[40:80] = 0.0
+
+    rows = split_timeline_from_asd(vis, sc, total_samples, "test_vid")
+    assert rows[0]["start_sample"] == 0 and rows[-1]["end_sample"] == total_samples
+    for a, b in zip(rows, rows[1:]):
+        assert a["end_sample"] == b["start_sample"] and b["start_sample"] % FRAME == 0
+
+    active = [r for r in rows if r["is_visual_active"]]
+    inactive = [r for r in rows if not r["is_visual_active"]]
+    assert len(active) == 1
+    assert active[0]["start_sec"] <= 250 / 25 and active[0]["end_sec"] >= 405 / 25
+    assert any(not r["is_visual_active"] and r["start_sec"] == 0.0 and r["end_sec"] >= 8.0 for r in inactive)
+    assert len(inactive) >= 2
+
+    # Long continuous 22 s speech run splits cleanly <= 14 s at ASD valley
+    n2 = 550
+    vis2 = np.ones(n2, dtype=np.bool_)
+    sc2 = np.full(n2, 2.5, dtype=np.float32)
+    sc2[260:265] = 0.6
+    rows2 = split_timeline_from_asd(vis2, sc2, n2 * FRAME, "long_vid")
+    assert all(r["duration_sec"] <= 14.0 + 1e-6 for r in rows2)
+    assert len([r for r in rows2 if r["is_visual_active"]]) == 2
+    assert 10.0 <= rows2[0]["end_sec"] <= 11.0
 

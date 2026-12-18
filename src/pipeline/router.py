@@ -13,6 +13,7 @@ ROUTES = (*KEEP, NO_LIP, SINGING)
 
 LIVE_SING_MIN_SEED_RATIO = 0.35
 LIVE_SING_MIN_ASD_MEAN = 0.0
+LIVE_SING_MIN_SEED_FRAMES = 25
 
 
 def route_segment(row):
@@ -32,18 +33,21 @@ def route_segment(row):
     if row['valid_seed_ratio'] < 0.02:
         route = NO_LIP
         flags.append('no_target_lip_activity')
-    elif (speech < 0.30 and (music >= 0.20 or singing >= 0.015)) or (
-        speech < 0.20 and (bgm or music >= 0.10) and diar_spk == 0
-    ):
+    elif speech < 0.30 and (music >= 0.20 or singing >= 0.015):
         if (
-            row['valid_seed_ratio'] >= LIVE_SING_MIN_SEED_RATIO
+            diar_spk != 0
+            and row['valid_seed_ratio'] >= LIVE_SING_MIN_SEED_RATIO
             and row.get('asd_score_mean', -1.0) > LIVE_SING_MIN_ASD_MEAN
+            and row.get('valid_seed_frame_count', LIVE_SING_MIN_SEED_FRAMES) >= LIVE_SING_MIN_SEED_FRAMES
         ):
             route = R4
             flags.append('live_singing_vocal')
         else:
             route = SINGING
             flags.append('singing_or_bgm_only')
+    elif speech < 0.20 and (bgm or music >= 0.10) and diar_spk == 0:
+        route = SINGING
+        flags.append('singing_or_bgm_only')
     elif (rooms >= 2 and (visual >= 0.05 or diar >= 0.08)) or (rooms == 1 and music < 0.10 and diar >= 0.15):
         route = R3
         flags.append('multi_speaker_separated')

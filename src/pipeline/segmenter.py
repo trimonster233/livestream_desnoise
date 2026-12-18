@@ -5,6 +5,14 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from src.denoise.asd_gate import (
+    DEFAULT_COLLAR_FRAMES,
+    DEFAULT_HIGH_SCORE,
+    DEFAULT_LOW_SCORE,
+    DEFAULT_MIN_SEED_FRAMES,
+    _frame_masks,
+    _true_runs,
+)
 from src.denoise.contract import CANONICAL_SR as SR
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +21,12 @@ FPS = 25
 FRAME = SR // FPS
 MIN_SAMPLES, MAX_SAMPLES = 8 * SR, 14 * SR
 TARGET_SEC, SEARCH_SEC, PAUSE_MS = 11.5, 1.8, 160
+ASD_MERGE_GAP_FRAMES = 38    # 1.52 s: bridge natural clause pauses while splitting >1.5 s BGM gaps
+ASD_PAD_PRE_FRAMES = 12      # 0.48 s (+0.24 s mask collar = 0.72 s pre-buffer for onset backtracking)
+ASD_PAD_POST_FRAMES = 8      # 0.32 s (+0.24 s mask collar = 0.56 s post-buffer)
+ASD_MAX_FRAMES = 14 * FPS    # 14.0 s max segment duration
+ASD_MIN_SPLIT_FRAMES = 8 * FPS
+ASD_TAIL_MIN_FRAMES = 4 * FPS
 
 
 def wav_path(video_id):
@@ -75,3 +89,95 @@ def split_timeline(audio, video_id, sr=SR):
 def segment_video(video_id):
     path = wav_path(video_id)
     return split_timeline(read_span(path, 0, sf.info(path).frames, 2), video_id)
+
+
+def split_timeline_from_asd(
+    visible: np.ndarray,
+    scores: np.ndarray,
+    total_samples: int,
+    video_id: str,
+    *,
+    high_score: float = DEFAULT_HIGH_SCORE,
+    low_score: float = DEFAULT_LOW_SCORE,
+    collar_frames: int = DEFAULT_COLLAR_FRAMES,
+    min_seed_frames: int = DEFAULT_MIN_SEED_FRAMES,
+    merge_gap_frames: int = ASD_MERGE_GAP_FRAMES,
+    pad_pre_frames: int = ASD_PAD_PRE_FRAMES,
+    pad_post_frames: int = ASD_PAD_POST_FRAMES,
+    max_active_frames: int = ASD_MAX_FRAMES,
+    max_inactive_frames: int = ASD_MAX_FRAMES,
+) -> list[dict]:
+    """Partition [0, total_samples) cleanly into Light-ASD active utterances and inactive BGM gaps."""
+    n_frames = math.ceil(total_samples / FRAME)
+    assert visible.shape == scores.shape == (n_frames,), (video_id, visible.shape, scores.shape, n_frames)
+    assert visible.dtype == np.bool_ and np.isfinite(scores).all(), (video_id, visible.dtype)
+    assert total_samples > 0 and max_active_frames >= ASD_MIN_SPLIT_FRAMES and max_inactive_frames >= FPS
+
+    opened, _, valid = _frame_masks(visible, scores, high_score, low_score, collar_frames, min_seed_frames)
+    # Keep only opened runs that contain genuine visible valid_seed frames (exclude camera-off blackouts).
+    runs = [[int(s), int(e)] for s, e in _true_runs(opened) if valid[s:e].any()]
+
+    merged = []
+    for s, e in runs:
+        if merged and s - merged[-1][1] <= merge_gap_frames:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+
+    padded = []
+    for s, e in merged:
+        lo = max(0, s - pad_pre_frames)
+        hi = min(n_frames, e + pad_post_frames)
+        if padded and lo < padded[-1][1]:
+            mid = (padded[-1][1] + s) // 2
+            padded[-1][1] = mid
+            lo = mid
+        if hi > lo:
+            padded.append([lo, hi])
+
+    # Build a contiguous frame-grid partition of [0, n_frames) labeled by is_visual_active.
+    pieces = []
+    pos = 0
+    for s, e in padded:
+        if s > pos:
+            cur = pos
+            while s - cur > max_inactive_frames:
+                pieces.append((cur, cur + max_inactive_frames, False))
+                cur += max_inactive_frames
+            pieces.append((cur, s, False))
+        cur = s
+        while e - cur > max_active_frames:
+            lo_cut = cur + ASD_MIN_SPLIT_FRAMES
+            hi_cut = min(e - ASD_TAIL_MIN_FRAMES, cur + max_active_frames)
+            cut = cur + max_active_frames if hi_cut <= lo_cut else lo_cut + int(np.argmin(scores[lo_cut:hi_cut]))
+            pieces.append((cur, cut, True))
+            cur = cut
+        pieces.append((cur, e, True))
+        pos = e
+    if pos < n_frames:
+        cur = pos
+        while n_frames - cur > max_inactive_frames:
+            pieces.append((cur, cur + max_inactive_frames, False))
+            cur += max_inactive_frames
+        pieces.append((cur, n_frames, False))
+
+    rows = []
+    sample_pos = 0
+    for i, (f0, f1, is_active) in enumerate(pieces, 1):
+        start = f0 * FRAME
+        end = total_samples if i == len(pieces) else min(total_samples, f1 * FRAME)
+        assert start == sample_pos < end <= total_samples and start % FRAME == 0, (video_id, i, start, end, total_samples)
+        sample_pos = end
+        rows.append(dict(
+            video_id=video_id,
+            segment_id=f'{video_id}_{i:04d}',
+            start_sample=start,
+            end_sample=end,
+            total_samples=total_samples,
+            start_sec=start / SR,
+            end_sec=end / SR,
+            duration_sec=(end - start) / SR,
+            is_visual_active=bool(is_active),
+        ))
+    assert sample_pos == total_samples, (video_id, sample_pos, total_samples)
+    return rows

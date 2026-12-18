@@ -39,11 +39,19 @@ def video_info(path):
     return stream['width'], stream['height'], int(stream['nb_frames'])
 
 
-def visual_jobs(rows, *, gpus=phase1.GPUS):
+def visual_jobs(rows_or_videos, *, gpus=phase1.GPUS, workers_per_gpu=VISUAL_WORKERS):
+    import soundfile as sf
+
     tasks = []
-    videos = tuple(dict.fromkeys(row['video_id'] for row in rows))
+    if rows_or_videos and isinstance(rows_or_videos[0], str):
+        videos = tuple(dict.fromkeys(rows_or_videos))
+        sample_counts = {vid: sf.info(wav_path(vid)).frames for vid in videos}
+    else:
+        videos = tuple(dict.fromkeys(row['video_id'] for row in rows_or_videos))
+        sample_counts = {vid: next(row['total_samples'] for row in rows_or_videos if row['video_id'] == vid)
+                         for vid in videos}
     for vid in videos:
-        samples = next(row['total_samples'] for row in rows if row['video_id'] == vid)
+        samples = sample_counts[vid]
         for pane in PANES if vid == 's1_xiaoyu' else ['target']:
             path = video_path(vid, panorama=pane != 'target')
             width, height, count = video_info(path)
@@ -55,7 +63,7 @@ def visual_jobs(rows, *, gpus=phase1.GPUS):
                 tasks.append(dict(video_id=vid, pane=pane, start=start, end=min(count, start + BLOCK_FRAMES),
                                   count=count, samples=samples, width=width, height=height,
                                   name=f'{vid}_{pane}_{start}'))
-    n_groups = min(len(tasks), VISUAL_WORKERS * len(gpus))
+    n_groups = min(len(tasks), max(1, workers_per_gpu) * len(gpus))
     groups = [[] for _ in range(n_groups)]
     loads = [0] * len(groups)
 
@@ -372,7 +380,13 @@ def load_listeners():
 def ced_scan(models, waves):
     from src.eval.eval_activity import WINDOW, HOP, LABELS
 
-    windows = [np.lib.stride_tricks.sliding_window_view(wave, WINDOW)[::HOP] for wave in waves]
+    if not waves:
+        return []
+    windows = [
+        np.pad(wave, (0, WINDOW - len(wave)))[None] if len(wave) < WINDOW
+        else np.lib.stride_tricks.sliding_window_view(wave, WINDOW)[::HOP]
+        for wave in waves
+    ]
     inputs = np.concatenate(windows)
     config = models['config']
     outputs = []

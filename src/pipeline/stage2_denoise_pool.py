@@ -55,10 +55,11 @@ def offsets(length):
     return range(0, max(0, math.ceil((length - WINDOW) / HOP)) * HOP + 1, HOP)
 
 
-def worker_groups(rows, cards):
+def worker_groups(rows, cards, *, max_workers_per_gpu=None):
     groups = []
     for kind, devices in cards.items():
-        jobs = [(kind, gpu, []) for gpu in devices * WORKERS[kind]]
+        w_per_gpu = WORKERS[kind] if max_workers_per_gpu is None else min(WORKERS[kind], max_workers_per_gpu)
+        jobs = [(kind, gpu, []) for gpu in devices * max(1, w_per_gpu)]
         loads = [0] * len(jobs)
         subset = [row for row in rows if row['route'] == kind]
 
@@ -230,7 +231,7 @@ def separate_singing_vocal(model_and_cfg, audio_stereo: np.ndarray) -> np.ndarra
     return mono48.astype(np.float32, copy=False)
 
 
-def denoise(kind, models, rows, out):
+def denoise(kind, models, rows, out, *, batch_size=BATCH):
     cache, results = {}, []
     if kind == R0:
         waves = ((read_span(wav_path(r['video_id']), r['start_sample'], r['end_sample'], 2), []) for r in rows)
@@ -241,7 +242,7 @@ def denoise(kind, models, rows, out):
         )
     else:
         infer, cascade = models
-        waves = batch_enhance(infer, rows)
+        waves = batch_enhance(infer, rows, batch_size=batch_size)
     for row, (audio, seeds) in zip(rows, waves, strict=True):
         vid = row['video_id']
         if kind == R0:
