@@ -27,6 +27,7 @@ from src.pipeline.speaker_verify import (
     mute_frame_spans,
     mute_rejected_islands,
     should_reject_island,
+    verify_r4_singing_decisions,
 )
 
 SR = 48_000
@@ -326,6 +327,72 @@ def test_r4_live_singing_routing_and_audit():
     r_39 = route_segment(dict(base, segment_id="live_0039", valid_seed_ratio=0.48, asd_score_mean=0.11,
                               ced_speech=0.13, ced_music=0.13, ced_singing=0.008, diarizen_est_speakers=0))
     assert r_39["route"] == SINGING and not r_39["keep_for_training"]
+
+    # Strong continuous live singing where speech-only DiariZen outputs 0 (s5_sing_0042 profile) -> R4!
+    r_42 = route_segment(dict(base, segment_id="s5_sing_0042", valid_seed_ratio=0.83, asd_score_mean=1.59,
+                              opened_asd_score_mean=1.82, valid_seed_frame_count=253, diarizen_est_speakers=0))
+    assert r_42["route"] == R4 and r_42["keep_for_training"]
+
+    # Short soft outro diluted by 1.0s pre-pad (s5_sing_0058 profile) still enters Stage 0 R4 via opened_asd_score_mean!
+    r_58 = route_segment(dict(base, segment_id="s5_sing_0058", valid_seed_ratio=0.31, asd_score_mean=-0.18,
+                              opened_asd_score_mean=0.48, valid_seed_frame_count=28, diarizen_est_speakers=1))
+    assert r_58["route"] == R4 and r_58["keep_for_training"]
+
+
+def test_verify_r4_singing_decisions_separates_live_singing_from_chewing_and_male_bgm():
+    # Construct unit vectors in 4D with controlled cosine similarities:
+    # speech_anchor = [1, 0, 0, 0]
+    # streamer_sing = [0.26, 0.9656, 0, 0] (sim to speech = 0.26)
+    # streamer_outro = [0.18, 0.78, 0.599, 0] (sim to speech = 0.18, sim to sing ~ 0.80)
+    # male_bgm      = [0.12, 0.22, 0.0, 0.968] (sim to speech = 0.12, sim to sing ~ 0.24)
+    sa = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_core = np.array([0.26, 0.9656, 0.0, 0.0], dtype=np.float32)
+    v_outro = np.array([0.18, 0.78, 0.599, 0.0], dtype=np.float32)
+    v_male = np.array([0.12, 0.22, 0.0, 0.968], dtype=np.float32)
+
+    # Case 1: s5_sing-like video (core singing + soft outro + 2 male BGM segments)
+    metrics_s5 = [
+        dict(segment_id="s5_core1", duration_sec=12.0, den_asd_mean=2.37, den_asd_p90=4.42, has_signal=True),
+        dict(segment_id="s5_core2", duration_sec=11.0, den_asd_mean=2.65, den_asd_p90=4.19, has_signal=True),
+        dict(segment_id="s5_outro", duration_sec=3.1, den_asd_mean=0.20, den_asd_p90=1.25, has_signal=True),
+        dict(segment_id="s5_male1", duration_sec=3.2, den_asd_mean=0.59, den_asd_p90=2.11, has_signal=True),
+        dict(segment_id="s5_male2", duration_sec=4.0, den_asd_mean=-0.23, den_asd_p90=1.13, has_signal=True),
+    ]
+    embs_s5 = np.stack([v_core, v_core, v_outro, v_male, v_male])
+    dec_s5 = verify_r4_singing_decisions(metrics_s5, embs_s5, sa)
+    assert dec_s5["s5_core1"]["verified"] and dec_s5["s5_core1"]["mode"] == "core"
+    assert dec_s5["s5_core2"]["verified"] and dec_s5["s5_core2"]["mode"] == "core"
+    assert dec_s5["s5_outro"]["verified"] and dec_s5["s5_outro"]["mode"] == "singing_anchor"
+    assert not dec_s5["s5_male1"]["verified"] and dec_s5["s5_male1"]["mode"] == "rejected"
+    assert not dec_s5["s5_male2"]["verified"] and dec_s5["s5_male2"]["mode"] == "rejected"
+
+    # Case 2: s3_xinyi-like eating/chewing video with studio pop BGM -> 0 core -> all rejected!
+    metrics_s3 = [
+        dict(segment_id="s3_eat1", duration_sec=13.8, den_asd_mean=0.56, den_asd_p90=1.49, has_signal=True),
+        dict(segment_id="s3_eat2", duration_sec=11.6, den_asd_mean=0.76, den_asd_p90=1.50, has_signal=True),
+        dict(segment_id="s3_eat3", duration_sec=5.3, den_asd_mean=0.46, den_asd_p90=0.87, has_signal=True),
+    ]
+    embs_s3 = np.stack([v_core, v_core, v_core])
+    dec_s3 = verify_r4_singing_decisions(metrics_s3, embs_s3, sa)
+    assert all(not d["verified"] for d in dec_s3.values())
+
+    # Case 3: Pure-singing video with no speech segments (speech_anchor=None)
+    dec_nosp = verify_r4_singing_decisions(
+        [
+            dict(segment_id="pure_sing", duration_sec=12.0, den_asd_mean=2.1, den_asd_p90=4.0, has_signal=True),
+            dict(segment_id="pure_chew", duration_sec=8.0, den_asd_mean=0.6, den_asd_p90=1.4, has_signal=True),
+        ],
+        np.stack([v_core, v_male]),
+        None,
+    )
+    assert dec_nosp["pure_sing"]["verified"] and not dec_nosp["pure_chew"]["verified"]
+
+    # singing_unverified_dropped maps to unambiguous drop tier
+    v_drop_r4 = classify_segment_quality(
+        dict(route=SINGING, keep_for_training=False, flags=["singing_unverified_dropped"]),
+        None,
+    )
+    assert v_drop_r4["training_tier"] == "drop"
 
 
 def test_split_timeline_from_asd_utterance_aligned():

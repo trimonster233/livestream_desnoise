@@ -308,11 +308,13 @@ def visual_features(row, cache):
             diagnostics[pane + '_lip_active_ratio'] = float(speaking.mean())
             if stable:
                 guests |= speaking
+    opened_vis = opened & visible
     return dict(face_present_ratio=float(visible.mean()), multi_face_frames=int(cache['multi'][span].sum()),
                 room_face_count=count, visual_overlap_ratio=float((seed & guests).mean()),
                 lip_active_ratio=float(seed.mean()), valid_seed_ratio=float(valid.mean()),
                 valid_seed_frame_count=int(valid.sum()), asd_gate_open_ratio=float(opened.mean()),
-                asd_score_mean=float(scores[visible].mean()) if visible.any() else 0., **diagnostics)
+                asd_score_mean=float(scores[visible].mean()) if visible.any() else 0.,
+                opened_asd_score_mean=float(scores[opened_vis].mean()) if opened_vis.any() else 0., **diagnostics)
 
 
 def load_cache(out, vid):

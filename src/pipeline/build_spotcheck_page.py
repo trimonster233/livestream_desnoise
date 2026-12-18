@@ -158,6 +158,11 @@ def build_spotcheck_page(run_dir: Path) -> Path:
             if spk_q and spk_q.get("post_min_sim") is not None:
                 sim = spk_q["post_min_sim"]
                 cln_chips.append(chip(f"主播声纹 {num(sim, 3)}", "pass" if sim >= 0.35 else "bad"))
+            if spk_q and spk_q.get("singing_verified_mode"):
+                mode_zh = "核心清唱" if spk_q["singing_verified_mode"] == "core" else "同歌锚定"
+                s_sim = spk_q.get("singing_anchor_sim")
+                s_txt = f" · 唱锚 {num(s_sim, 2)}" if s_sim is not None else ""
+                cln_chips.append(chip(f"清唱核验({mode_zh}){s_txt}", "pass"))
             if spk_q and spk_q.get("muted_islands"):
                 cln_chips.append(chip(f"已切非主播岛 {spk_q['muted_islands']} 个", "pass"))
             if spk_q and spk_q.get("sub_muted_spans"):

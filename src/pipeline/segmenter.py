@@ -22,7 +22,7 @@ FRAME = SR // FPS
 MIN_SAMPLES, MAX_SAMPLES = 8 * SR, 14 * SR
 TARGET_SEC, SEARCH_SEC, PAUSE_MS = 11.5, 1.8, 160
 ASD_MERGE_GAP_FRAMES = 38    # 1.52 s: bridge natural clause pauses while splitting >1.5 s BGM gaps
-ASD_PAD_PRE_FRAMES = 12      # 0.48 s (+0.24 s mask collar = 0.72 s pre-buffer for onset backtracking)
+ASD_PAD_PRE_FRAMES = 25      # 1.00 s (+0.24 s mask collar): protect heavy-BGM speech onsets from raw-ASD lag
 ASD_PAD_POST_FRAMES = 8      # 0.32 s (+0.24 s mask collar = 0.56 s post-buffer)
 ASD_MAX_FRAMES = 14 * FPS    # 14.0 s max segment duration
 ASD_MIN_SPLIT_FRAMES = 8 * FPS

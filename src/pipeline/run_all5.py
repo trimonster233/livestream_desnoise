@@ -765,9 +765,8 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                 pool.clean_path(out, r).unlink(missing_ok=True)
                 empty_after_refine.add(r['segment_id'])
 
-        # Stage 2c: CAM++ speaker verification filter on kept SPEECH segments with active signal.
-        # Skip R4_SINGING_VOCAL because a streamer's own dry singing has ~0.26-0.30 cosine sim vs speaking anchor.
-        verify_candidates = [r for r in kept if r['route'] != R4 and r['segment_id'] not in empty_after_refine]
+        # Stage 2c: CAM++ verification on ALL kept segments (speech island filter + R4 singing anchor verification).
+        verify_candidates = [r for r in kept if r['segment_id'] not in empty_after_refine]
         if verify_candidates and 'sense' in resident:
             phase1.save(work / 'verify_rows.json', verify_candidates)
             resident['sense'].send('verify_speaker')
@@ -776,7 +775,7 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         else:
             verify_rec, speaker_map = None, {}
 
-        # Build final_routed incorporating refined-ASD & CAM++ speaker-mismatch drops.
+        # Build final_routed incorporating refined-ASD & CAM++ speaker/singing verification drops.
         final_routed = []
         for row in routed:
             cid = row['segment_id']
@@ -786,6 +785,7 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                 updated['asd_backtrack_added_frames'] = refined_map[cid]['asd_gate_backtrack_added_frames']
             if cid in empty_after_refine:
                 updated['route'] = SINGING
+                updated['content_type'] = 'drop'
                 updated['keep_for_training'] = False
                 if 'refined_asd_empty' not in updated['flags']:
                     updated['flags'].append('refined_asd_empty')
@@ -795,10 +795,19 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                 updated['campp_sub_muted_spans'] = sp.get('sub_muted_spans') or []
                 updated['campp_muted_ratio'] = sp['muted_ratio']
                 updated['campp_post_min_sim'] = sp['post_min_sim']
+                if 'singing_verified_mode' in sp:
+                    updated['singing_verified_mode'] = sp['singing_verified_mode']
+                    updated['singing_speech_sim'] = sp.get('singing_speech_sim')
+                    updated['singing_anchor_sim'] = sp.get('singing_anchor_sim')
                 if sp['all_muted']:
                     updated['route'] = SINGING
+                    updated['content_type'] = 'drop'
                     updated['keep_for_training'] = False
-                    if 'speaker_mismatch_dropped' not in updated['flags']:
+                    if row['route'] == R4:
+                        updated['flags'] = [f for f in updated['flags'] if f != 'live_singing_vocal']
+                        if 'singing_unverified_dropped' not in updated['flags']:
+                            updated['flags'].append('singing_unverified_dropped')
+                    elif 'speaker_mismatch_dropped' not in updated['flags']:
                         updated['flags'].append('speaker_mismatch_dropped')
                 elif (sp['muted_islands'] > 0 or sp.get('sub_muted_spans')) and 'campp_partial_mute' not in updated['flags']:
                     updated['flags'].append('campp_partial_mute')

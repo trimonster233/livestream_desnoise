@@ -52,6 +52,16 @@ OMITTED_SPEECH_SIM = 0.50
 OMITTED_SPEECH_DUR_SEC = 0.40
 OMITTED_SPEECH_DROP_DB = 15.0
 
+# Post-separation R4 singing verification thresholds (vocal-refined Light-ASD + CAM++ speech/singing anchors).
+SING_CORE_MIN_DEN_ASD_MEAN = 0.85
+SING_CORE_MIN_DEN_ASD_P90 = 2.0
+SING_CORE_MIN_SPEECH_SIM = 0.18
+SING_CORE_NO_SPEECH_DEN_ASD_MEAN = 1.20
+SING_CORE_NO_SPEECH_DEN_ASD_P90 = 2.5
+SING_ANCHOR_MIN_DEN_ASD_P90 = 1.0
+SING_ANCHOR_MIN_SING_SIM = 0.55
+SING_ANCHOR_MIN_SPEECH_SIM = 0.15
+
 
 def detect_voiced_islands(
     audio: np.ndarray,
@@ -357,10 +367,91 @@ def _embed_waves(campp_model, waves_16k: list[np.ndarray]) -> np.ndarray:
     return (out / np.maximum(norms, 1e-8)).astype(np.float32)
 
 
+def verify_r4_singing_decisions(
+    r4_metrics: list[dict],
+    embeddings: np.ndarray,
+    speech_anchor: np.ndarray | None,
+) -> dict[str, dict]:
+    """Verify post-separation R4 vocals against vocal-refined Light-ASD and CAM++ speech/singing anchors.
+
+    Separates genuine live singing from background pop vocals during eating/chewing (low refined ASD)
+    or different-speaker/male BGM tracks (low CAM++ similarity), while rescuing soft song outros via
+    self-consistency against the streamer's confirmed singing anchor.
+    """
+    n = len(r4_metrics)
+    if n == 0:
+        return {}
+    assert embeddings.ndim == 2 and len(embeddings) == n and np.isfinite(embeddings).all(), (embeddings.shape, n)
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+    unit = embeddings.astype(np.float64) / np.maximum(norms, 1e-8)
+
+    if speech_anchor is not None:
+        sa = np.asarray(speech_anchor, dtype=np.float64)
+        assert sa.shape == (unit.shape[1],) and np.isfinite(sa).all(), sa.shape
+        sa_norm = float(np.linalg.norm(sa))
+        assert sa_norm > 0
+        speech_sims = (unit @ (sa / sa_norm)).tolist()
+    else:
+        speech_sims = [None] * n
+
+    core_indices = []
+    for i, meta in enumerate(r4_metrics):
+        d_mean = float(meta['den_asd_mean'])
+        d_p90 = float(meta['den_asd_p90'])
+        sp_sim = speech_sims[i]
+        if not meta.get('has_signal', True):
+            continue
+        if sp_sim is not None:
+            is_core = (d_mean >= SING_CORE_MIN_DEN_ASD_MEAN or d_p90 >= SING_CORE_MIN_DEN_ASD_P90) and sp_sim >= SING_CORE_MIN_SPEECH_SIM
+        else:
+            is_core = d_mean >= SING_CORE_NO_SPEECH_DEN_ASD_MEAN and d_p90 >= SING_CORE_NO_SPEECH_DEN_ASD_P90
+        if is_core:
+            core_indices.append(i)
+
+    sing_anchor = None
+    if core_indices:
+        weights = np.array([max(0.5, float(r4_metrics[i].get('duration_sec', 1.0))) for i in core_indices], dtype=np.float64)
+        raw_anchor = (unit[core_indices] * weights[:, None]).sum(axis=0)
+        norm = float(np.linalg.norm(raw_anchor))
+        assert norm > 0 and np.isfinite(raw_anchor).all(), norm
+        sing_anchor = raw_anchor / norm
+
+    sing_sims = (unit @ sing_anchor).tolist() if sing_anchor is not None else [None] * n
+    core_set = set(core_indices)
+    decisions = {}
+    for i, meta in enumerate(r4_metrics):
+        cid = meta['segment_id']
+        d_mean = float(meta['den_asd_mean'])
+        d_p90 = float(meta['den_asd_p90'])
+        sp_sim = speech_sims[i]
+        sg_sim = sing_sims[i]
+        if i in core_set:
+            verified, mode = True, 'core'
+        elif (
+            meta.get('has_signal', True)
+            and sg_sim is not None
+            and d_p90 >= SING_ANCHOR_MIN_DEN_ASD_P90
+            and sg_sim >= SING_ANCHOR_MIN_SING_SIM
+            and (sp_sim is None or sp_sim >= SING_ANCHOR_MIN_SPEECH_SIM)
+        ):
+            verified, mode = True, 'singing_anchor'
+        else:
+            verified, mode = False, 'rejected'
+        decisions[cid] = dict(
+            verified=verified,
+            mode=mode,
+            speech_sim=round(float(sp_sim), 4) if sp_sim is not None else None,
+            singing_sim=round(float(sg_sim), 4) if sg_sim is not None else None,
+            den_asd_mean=round(d_mean, 4),
+            den_asd_p90=round(d_p90, 4),
+        )
+    return decisions
+
+
 def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
-    """Run CAM++ island verification per video on gated clean_segments and mute non-streamer leaks."""
+    """Run CAM++ verification per video on gated clean_segments (speech islands + R4 singing anchor)."""
     from . import stage2_denoise_pool as pool
-    from .router import R0
+    from .router import R0, R4
 
     if not rows:
         return {}
@@ -370,9 +461,11 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
 
     results = {}
     for vid, vrows in by_video.items():
+        speech_rows = [r for r in vrows if r['route'] != R4]
+        r4_rows = [r for r in vrows if r['route'] == R4]
         audio_map = {}
         anchor_meta, anchor_waves = [], []
-        for row in vrows:
+        for row in speech_rows:
             cid = row['segment_id']
             path = pool.clean_path(out, row)
             wav, rate = sf.read(path, dtype='float32', always_2d=True)
@@ -384,175 +477,229 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                 anchor_waves.append(_island_wave_16k(mono, SR, isl))
 
         if not anchor_waves:
-            for row in vrows:
+            anchor, ref_med_db = None, -40.0
+            for row in speech_rows:
                 results[row['segment_id']] = dict(
                     anchor_ref_db=-40.0, total_islands=0, muted_islands=0, muted_ratio=0.0,
                     pre_min_sim=None, post_min_sim=None, post_mean_sim=None,
                     all_muted=not audio_map[row['segment_id']][2].any(),
-                    islands=[],
+                    islands=[], omitted_target_islands=[],
                 )
-            continue
+        else:
+            anchor_embs = _embed_waves(campp_model, anchor_waves)
+            anchor, ref_med_db = build_speaker_anchor(anchor_embs, anchor_meta)
+            scan_thr_db = max(ISLAND_MIN_THR_DB, ref_med_db - 32.0)
 
-        anchor_embs = _embed_waves(campp_model, anchor_waves)
-        anchor, ref_med_db = build_speaker_anchor(anchor_embs, anchor_meta)
-        scan_thr_db = max(ISLAND_MIN_THR_DB, ref_med_db - 32.0)
+            # Second pass at adaptive low threshold to catch quiet leaked background singing.
+            seg_islands = {}
+            all_waves = []
+            wave_slices = {}
+            for row in speech_rows:
+                cid = row['segment_id']
+                mono = audio_map[cid][2]
+                isls = detect_voiced_islands(mono, SR, thr_db=scan_thr_db)
+                seg_islands[cid] = isls
+                start_idx = len(all_waves)
+                for isl in isls:
+                    all_waves.append(_island_wave_16k(mono, SR, isl))
+                wave_slices[cid] = (start_idx, len(all_waves))
 
-        # Second pass at adaptive low threshold to catch quiet leaked background singing.
-        seg_islands = {}
-        all_waves = []
-        wave_slices = {}
-        for row in vrows:
-            cid = row['segment_id']
-            mono = audio_map[cid][2]
-            isls = detect_voiced_islands(mono, SR, thr_db=scan_thr_db)
-            seg_islands[cid] = isls
-            start_idx = len(all_waves)
-            for isl in isls:
-                all_waves.append(_island_wave_16k(mono, SR, isl))
-            wave_slices[cid] = (start_idx, len(all_waves))
+            all_embs = _embed_waves(campp_model, all_waves)
+            all_sims = (all_embs @ anchor).tolist() if len(all_embs) else []
 
-        all_embs = _embed_waves(campp_model, all_waves)
-        all_sims = (all_embs @ anchor).tolist() if len(all_embs) else []
+            # Precompute island-level rejections and batch sliding-window CAM++ for long kept islands.
+            seg_decisions = {}
+            slide_waves = []
+            slide_jobs = []  # (cid, isl_start, isl_end, win_starts_ends, slice_s, slice_e, db_slice)
+            slide_pk_thr = max(-65.0, ref_med_db - 28.0)
 
-        # Precompute island-level rejections and batch sliding-window CAM++ for long kept islands.
-        seg_decisions = {}
-        slide_waves = []
-        slide_jobs = []  # (cid, isl_start, isl_end, win_starts_ends, slice_s, slice_e, db_slice)
-        slide_pk_thr = max(-65.0, ref_med_db - 28.0)
+            for row in speech_rows:
+                cid = row['segment_id']
+                _, _, mono, _ = audio_map[cid]
+                isls = seg_islands[cid]
+                s_idx, e_idx = wave_slices[cid]
+                sims = all_sims[s_idx:e_idx]
+                rejected, island_records = [], []
+                for isl, sim in zip(isls, sims, strict=True):
+                    rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
+                    rejected.append(rej)
+                    island_records.append(dict(
+                        start_sec=round(isl['start_sec'], 3), end_sec=round(isl['end_sec'], 3),
+                        dur_sec=round(isl['dur_sec'], 3), peak_db=round(isl['peak_db'], 2),
+                        med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
+                        rejected=bool(rej), reason=reason,
+                    ))
+                seg_decisions[cid] = (sims, rejected, island_records)
 
-        for row in vrows:
-            cid = row['segment_id']
-            _, _, mono, _ = audio_map[cid]
-            isls = seg_islands[cid]
-            s_idx, e_idx = wave_slices[cid]
-            sims = all_sims[s_idx:e_idx]
-            rejected, island_records = [], []
-            for isl, sim in zip(isls, sims, strict=True):
-                rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
-                rejected.append(rej)
-                island_records.append(dict(
-                    start_sec=round(isl['start_sec'], 3), end_sec=round(isl['end_sec'], 3),
-                    dur_sec=round(isl['dur_sec'], 3), peak_db=round(isl['peak_db'], 2),
-                    med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
-                    rejected=bool(rej), reason=reason,
-                ))
-            seg_decisions[cid] = (sims, rejected, island_records)
+                db_full = frame_rms_db(mono, SR)
+                for isl, rej in zip(isls, rejected, strict=True):
+                    if rej or (isl['end_frame'] - isl['start_frame']) < SLIDE_MIN_ISLAND_FRAMES:
+                        continue
+                    is0, is1 = isl['start_frame'], isl['end_frame']
+                    starts = list(range(is0, max(is0 + 1, is1 - SLIDE_WIN_FRAMES + 1), SLIDE_HOP_FRAMES))
+                    tail = max(is0, is1 - SLIDE_WIN_FRAMES)
+                    if starts[-1] != tail:
+                        starts.append(tail)
+                    w_bounds = []
+                    w_s0 = len(slide_waves)
+                    for ws in starts:
+                        we = min(is1, ws + SLIDE_WIN_FRAMES)
+                        if float(db_full[ws:we].max()) > slide_pk_thr:
+                            slide_waves.append(_island_wave_16k(mono, SR, dict(start_frame=ws, end_frame=we)))
+                            w_bounds.append((ws - is0, we - is0))
+                    if w_bounds:
+                        slide_jobs.append((cid, is0, is1, w_bounds, w_s0, len(slide_waves), db_full[is0:is1]))
 
-            db_full = frame_rms_db(mono, SR)
-            for isl, rej in zip(isls, rejected, strict=True):
-                if rej or (isl['end_frame'] - isl['start_frame']) < SLIDE_MIN_ISLAND_FRAMES:
-                    continue
-                is0, is1 = isl['start_frame'], isl['end_frame']
-                starts = list(range(is0, max(is0 + 1, is1 - SLIDE_WIN_FRAMES + 1), SLIDE_HOP_FRAMES))
-                tail = max(is0, is1 - SLIDE_WIN_FRAMES)
-                if starts[-1] != tail:
-                    starts.append(tail)
-                w_bounds = []
-                w_s0 = len(slide_waves)
-                for ws in starts:
-                    we = min(is1, ws + SLIDE_WIN_FRAMES)
-                    if float(db_full[ws:we].max()) > slide_pk_thr:
-                        slide_waves.append(_island_wave_16k(mono, SR, dict(start_frame=ws, end_frame=we)))
-                        w_bounds.append((ws - is0, we - is0))
-                if w_bounds:
-                    slide_jobs.append((cid, is0, is1, w_bounds, w_s0, len(slide_waves), db_full[is0:is1]))
+            slide_sims = (_embed_waves(campp_model, slide_waves) @ anchor).tolist() if slide_waves else []
+            sub_mutes_by_seg = {row['segment_id']: [] for row in speech_rows}
+            for cid, is0, is1, w_bounds, w_s0, w_s1, db_slice in slide_jobs:
+                fmax = np.full(is1 - is0, -1.0, dtype=np.float32)
+                for (ls, le), s_val in zip(w_bounds, slide_sims[w_s0:w_s1], strict=True):
+                    fmax[ls:le] = np.maximum(fmax[ls:le], s_val)
+                for rs, re_ in find_mixed_island_mute_spans(fmax, db_slice, ref_med_db):
+                    sub_mutes_by_seg[cid].append((is0 + rs, is0 + re_))
 
-        slide_sims = (_embed_waves(campp_model, slide_waves) @ anchor).tolist() if slide_waves else []
-        sub_mutes_by_seg = {row['segment_id']: [] for row in vrows}
-        for cid, is0, is1, w_bounds, w_s0, w_s1, db_slice in slide_jobs:
-            fmax = np.full(is1 - is0, -1.0, dtype=np.float32)
-            for (ls, le), s_val in zip(w_bounds, slide_sims[w_s0:w_s1], strict=True):
-                fmax[ls:le] = np.maximum(fmax[ls:le], s_val)
-            for rs, re_ in find_mixed_island_mute_spans(fmax, db_slice, ref_med_db):
-                sub_mutes_by_seg[cid].append((is0 + rs, is0 + re_))
+            for row in speech_rows:
+                cid = row['segment_id']
+                path, wav, mono, _ = audio_map[cid]
+                isls = seg_islands[cid]
+                sims, rejected, island_records = seg_decisions[cid]
+                sub_mutes = sub_mutes_by_seg[cid]
 
-        for row in vrows:
-            cid = row['segment_id']
-            path, wav, mono, _ = audio_map[cid]
-            isls = seg_islands[cid]
-            sims, rejected, island_records = seg_decisions[cid]
-            sub_mutes = sub_mutes_by_seg[cid]
-
-            muted_frames = sum(
-                isl['end_frame'] - isl['start_frame']
-                for isl, rej in zip(isls, rejected, strict=True) if rej
-            ) + sum(e - s for s, e in sub_mutes)
-            total_frames = max(1, math.ceil(len(mono) / FRAME))
-            t_write = monotonic()
-            updated = wav if wav.shape[1] == 2 else mono
-            changed = any(rejected) or bool(sub_mutes)
-            if any(rejected):
-                updated = mute_rejected_islands(updated, SR, isls, rejected)
-            if sub_mutes:
-                updated = mute_frame_spans(updated, SR, sub_mutes)
-            has_signal = bool(updated.any())
-            if not has_signal:
-                path.unlink(missing_ok=True)
-            elif changed:
-                length = row['end_sample'] - row['start_sample']
-                assert validate_waveform(updated, SR, length / SR) == 0., cid
-                sf.write(path, updated, SR, subtype='PCM_16')
-                saved = read_span(path, 0, length, wav.shape[1])
-                assert sf.info(path).frames == length and sf.info(path).subtype == 'PCM_16', path
-                has_signal = bool(saved.any())
+                muted_frames = sum(
+                    isl['end_frame'] - isl['start_frame']
+                    for isl, rej in zip(isls, rejected, strict=True) if rej
+                ) + sum(e - s for s, e in sub_mutes)
+                total_frames = max(1, math.ceil(len(mono) / FRAME))
+                t_write = monotonic()
+                updated = wav if wav.shape[1] == 2 else mono
+                changed = any(rejected) or bool(sub_mutes)
+                if any(rejected):
+                    updated = mute_rejected_islands(updated, SR, isls, rejected)
+                if sub_mutes:
+                    updated = mute_frame_spans(updated, SR, sub_mutes)
+                has_signal = bool(updated.any())
                 if not has_signal:
                     path.unlink(missing_ok=True)
+                elif changed:
+                    length = row['end_sample'] - row['start_sample']
+                    assert validate_waveform(updated, SR, length / SR) == 0., cid
+                    sf.write(path, updated, SR, subtype='PCM_16')
+                    saved = read_span(path, 0, length, wav.shape[1])
+                    assert sf.info(path).frames == length and sf.info(path).subtype == 'PCM_16', path
+                    has_signal = bool(saved.any())
+                    if not has_signal:
+                        path.unlink(missing_ok=True)
 
-            kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
-            final_mono = updated.mean(axis=1) if updated.ndim == 2 else updated
-            results[cid] = dict(
-                anchor_ref_db=round(ref_med_db, 2),
-                scan_thr_db=round(scan_thr_db, 2),
-                total_islands=len(isls),
-                muted_islands=int(sum(rejected)),
-                sub_muted_spans=[[round(s / FPS, 2), round(e / FPS, 2)] for s, e in sub_mutes],
-                muted_ratio=round(min(1.0, muted_frames / total_frames), 6),
-                pre_min_sim=round(min(sims), 4) if sims else None,
-                post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
-                post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,
-                all_muted=not has_signal,
-                write_start=t_write,
-                write_end=monotonic(),
-                islands=island_records,
-                omitted_target_islands=[],
-            )
-            audio_map[cid] = (path, wav, final_mono, row)
+                kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
+                final_mono = updated.mean(axis=1) if updated.ndim == 2 else updated
+                results[cid] = dict(
+                    anchor_ref_db=round(ref_med_db, 2),
+                    scan_thr_db=round(scan_thr_db, 2),
+                    total_islands=len(isls),
+                    muted_islands=int(sum(rejected)),
+                    sub_muted_spans=[[round(s / FPS, 2), round(e / FPS, 2)] for s, e in sub_mutes],
+                    muted_ratio=round(min(1.0, muted_frames / total_frames), 6),
+                    pre_min_sim=round(min(sims), 4) if sims else None,
+                    post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
+                    post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,
+                    all_muted=not has_signal,
+                    write_start=t_write,
+                    write_end=monotonic(),
+                    islands=island_records,
+                    omitted_target_islands=[],
+                )
+                audio_map[cid] = (path, wav, final_mono, row)
 
-        # Read-only audit: flag single-person segments where an audible target-speaker island in
-        # ungated audio was completely silenced by ASD gating (e.g., lip occlusion).
-        omit_waves, omit_meta = [], []
-        for row in vrows:
-            cid = row['segment_id']
-            if row.get('room_face_count', 1) != 1 or row.get('route') == R0 or results[cid]['all_muted']:
-                continue
-            ug_path = pool.ungated_path(out, row)
-            if not ug_path.is_file():
-                continue
-            ctx_lo, ctx_hi = pool.context_bounds(row)
-            ug_ctx = read_span(ug_path, 0, ctx_hi - ctx_lo, 1)[:, 0]
-            seg_ug = ug_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
-            cl_db = frame_rms_db(audio_map[cid][2], SR, FPS)
-            for isl in detect_voiced_islands(seg_ug, SR, thr_db=ANCHOR_THR_DB):
-                s_f, e_f = isl['start_frame'], isl['end_frame']
-                cl_active = float((cl_db[s_f:e_f] > -65.0).mean()) if e_f > s_f else 0.0
-                if (
-                    cl_active < 0.25
-                    and isl['dur_sec'] >= OMITTED_SPEECH_DUR_SEC
-                    and isl['peak_db'] > ref_med_db - OMITTED_SPEECH_DROP_DB
-                ):
-                    omit_waves.append(_island_wave_16k(seg_ug, SR, isl))
-                    omit_meta.append((cid, isl))
-        if omit_waves:
-            omit_sims = (_embed_waves(campp_model, omit_waves) @ anchor).tolist()
-            for (cid, isl), sim in zip(omit_meta, omit_sims, strict=True):
-                if sim >= OMITTED_SPEECH_SIM:
-                    results[cid]['omitted_target_islands'].append(dict(
-                        start_sec=round(isl['start_sec'], 2),
-                        end_sec=round(isl['end_sec'], 2),
-                        dur_sec=round(isl['dur_sec'], 2),
-                        peak_db=round(isl['peak_db'], 2),
-                        sim=round(float(sim), 4),
-                    ))
+            # Read-only audit: flag single-person segments where an audible target-speaker island in
+            # ungated audio was completely silenced by ASD gating (e.g., lip occlusion).
+            omit_waves, omit_meta = [], []
+            for row in speech_rows:
+                cid = row['segment_id']
+                if row.get('room_face_count', 1) != 1 or row.get('route') == R0 or results[cid]['all_muted']:
+                    continue
+                ug_path = pool.ungated_path(out, row)
+                if not ug_path.is_file():
+                    continue
+                ctx_lo, ctx_hi = pool.context_bounds(row)
+                ug_ctx = read_span(ug_path, 0, ctx_hi - ctx_lo, 1)[:, 0]
+                seg_ug = ug_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
+                cl_db = frame_rms_db(audio_map[cid][2], SR, FPS)
+                for isl in detect_voiced_islands(seg_ug, SR, thr_db=ANCHOR_THR_DB):
+                    s_f, e_f = isl['start_frame'], isl['end_frame']
+                    cl_active = float((cl_db[s_f:e_f] > -65.0).mean()) if e_f > s_f else 0.0
+                    if (
+                        cl_active < 0.25
+                        and isl['dur_sec'] >= OMITTED_SPEECH_DUR_SEC
+                        and isl['peak_db'] > ref_med_db - OMITTED_SPEECH_DROP_DB
+                    ):
+                        omit_waves.append(_island_wave_16k(seg_ug, SR, isl))
+                        omit_meta.append((cid, isl))
+            if omit_waves:
+                omit_sims = (_embed_waves(campp_model, omit_waves) @ anchor).tolist()
+                for (cid, isl), sim in zip(omit_meta, omit_sims, strict=True):
+                    if sim >= OMITTED_SPEECH_SIM:
+                        results[cid]['omitted_target_islands'].append(dict(
+                            start_sec=round(isl['start_sec'], 2),
+                            end_sec=round(isl['end_sec'], 2),
+                            dur_sec=round(isl['dur_sec'], 2),
+                            peak_db=round(isl['peak_db'], 2),
+                            sim=round(float(sim), 4),
+                        ))
+
+        if r4_rows:
+            r4_metrics, r4_waves, r4_paths = [], [], {}
+            refined_dir = out / 'work' / 'refined_asd'
+            for row in r4_rows:
+                cid = row['segment_id']
+                path = pool.clean_path(out, row)
+                wav, rate = sf.read(path, dtype='float32', always_2d=True)
+                assert rate == SR and len(wav) == row['end_sample'] - row['start_sample'], (path, wav.shape)
+                mono = wav.mean(axis=1)
+                r4_paths[cid] = path
+                with np.load(refined_dir / f'{cid}.npz', allow_pickle=False) as z:
+                    den_s = z['denoised_scores']
+                    vis = z['visible']
+                scores_v = den_s[vis] if vis.any() else den_s
+                assert len(scores_v) > 0 and np.isfinite(scores_v).all(), cid
+                r4_metrics.append(dict(
+                    segment_id=cid,
+                    duration_sec=float(row['duration_sec']),
+                    den_asd_mean=float(scores_v.mean()),
+                    den_asd_p90=float(np.percentile(scores_v, 90)),
+                    has_signal=bool(mono.any()),
+                ))
+                n_frames = max(1, math.ceil(len(mono) / FRAME))
+                r4_waves.append(_island_wave_16k(mono, SR, dict(start_frame=0, end_frame=n_frames)))
+            r4_embs = _embed_waves(campp_model, r4_waves)
+            r4_decisions = verify_r4_singing_decisions(r4_metrics, r4_embs, anchor)
+            for row in r4_rows:
+                cid = row['segment_id']
+                dec = r4_decisions[cid]
+                t_write = monotonic()
+                if not dec['verified']:
+                    r4_paths[cid].unlink(missing_ok=True)
+                results[cid] = dict(
+                    anchor_ref_db=round(ref_med_db, 2),
+                    total_islands=0,
+                    muted_islands=0,
+                    sub_muted_spans=[],
+                    muted_ratio=0.0 if dec['verified'] else 1.0,
+                    pre_min_sim=None,
+                    post_min_sim=None,
+                    post_mean_sim=None,
+                    all_muted=not dec['verified'],
+                    singing_verified=bool(dec['verified']),
+                    singing_verified_mode=dec['mode'],
+                    singing_speech_sim=dec['speech_sim'],
+                    singing_anchor_sim=dec['singing_sim'],
+                    den_asd_mean=dec['den_asd_mean'],
+                    den_asd_p90=dec['den_asd_p90'],
+                    write_start=t_write,
+                    write_end=monotonic(),
+                    islands=[],
+                    omitted_target_islands=[],
+                )
     return results
 
 

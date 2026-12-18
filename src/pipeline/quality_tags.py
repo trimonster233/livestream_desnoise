@@ -19,6 +19,7 @@ DROP_FLAGS = (
     'singing_or_bgm_only',
     'refined_asd_empty',
     'speaker_mismatch_dropped',
+    'singing_unverified_dropped',
 )
 INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute', 'live_singing_vocal')
 
@@ -28,6 +29,7 @@ TAG_META_ZH = {
     'singing_or_bgm_only': ('纯唱歌或纯BGM', 'drop'),
     'refined_asd_empty': ('去噪后无有效口型', 'drop'),
     'speaker_mismatch_dropped': ('整段非主播声纹', 'drop'),
+    'singing_unverified_dropped': ('清唱核验未通过·疑似原唱/进食', 'drop'),
     'low_face_coverage': ('人脸占比不足(<50%)', 'drop'),
     'borderline_singing': ('强伴唱临界高危', 'bad'),
     'low_speaker_sim': ('声纹偏低·疑似残唱/变声', 'bad'),
