@@ -181,3 +181,106 @@ def split_timeline_from_asd(
         ))
     assert sample_pos == total_samples, (video_id, sample_pos, total_samples)
     return rows
+
+
+CED_SPLIT_MIN_DUR_SEC = 14.0
+CED_SPEECH_WIN_THR = 0.45
+CED_MUSIC_SPEECH_MAX = 0.15
+CED_MUSIC_WIN_THR = 0.45
+CED_MIN_SPEECH_WINS = 2
+CED_MIN_MUSIC_WINS = 3
+
+
+def find_ced_scene_split_frame(
+    speech_wins: list[float],
+    music_wins: list[float],
+    scores: np.ndarray,
+    start_frame: int,
+    end_frame: int,
+) -> int | None:
+    """Detect a sharp speech <-> music-only cliff inside a long (>14 s) active run and return an ASD-valley cut."""
+    n_wins = len(speech_wins)
+    if n_wins < CED_MIN_SPEECH_WINS + CED_MIN_MUSIC_WINS or len(music_wins) != n_wins:
+        return None
+    if end_frame - start_frame <= round(CED_SPLIT_MIN_DUR_SEC * FPS):
+        return None
+    labels = [
+        'S' if sp >= CED_SPEECH_WIN_THR else ('M' if sp < CED_MUSIC_SPEECH_MAX and mu >= CED_MUSIC_WIN_THR else 'N')
+        for sp, mu in zip(speech_wins, music_wins, strict=True)
+    ]
+    s_idx = [i for i, lbl in enumerate(labels) if lbl == 'S']
+    m_idx = [i for i, lbl in enumerate(labels) if lbl == 'M']
+    if len(s_idx) < CED_MIN_SPEECH_WINS or len(m_idx) < CED_MIN_MUSIC_WINS:
+        return None
+
+    # Clean S -> M cliff (e.g. streamer talks then eats during loud pop song) or M -> S cliff.
+    k_win = None
+    if s_idx[-1] < m_idx[0]:
+        k_win = m_idx[0]
+    elif m_idx[-1] < s_idx[0]:
+        k_win = s_idx[0]
+    else:
+        return None
+
+    # Window i spans [2*i, 2*i + 4] s; the actual boundary sits ~1.5 s into the first window of the new regime.
+    nominal = start_frame + round((k_win * 2.0 + 1.5) * FPS)
+    lo = max(start_frame + ASD_TAIL_MIN_FRAMES, nominal - 2 * FPS)
+    hi = min(end_frame - ASD_TAIL_MIN_FRAMES, nominal + 2 * FPS)
+    if hi <= lo:
+        return None
+    return int(lo + int(np.argmin(scores[lo:hi])))
+
+
+def split_ced_scene_transitions(
+    rows: list[dict],
+    ced_map: dict[str, dict],
+    caches: dict[str, dict],
+) -> tuple[list[dict], dict[str, str], list[dict]]:
+    """Split >14 s active segments at sharp CED speech<->music cliffs, preserving sample-exact timeline."""
+    new_rows: list[dict] = []
+    unchanged_old_to_new: dict[str, str] = {}
+    rescan_rows: list[dict] = []
+    vid_counters: dict[str, int] = {}
+
+    def _emit(template: dict, start_sample: int, end_sample: int, is_active: bool) -> dict:
+        vid = template['video_id']
+        idx = vid_counters.get(vid, 0) + 1
+        vid_counters[vid] = idx
+        return dict(
+            video_id=vid,
+            segment_id=f'{vid}_{idx:04d}',
+            start_sample=start_sample,
+            end_sample=end_sample,
+            total_samples=template['total_samples'],
+            start_sec=start_sample / SR,
+            end_sec=end_sample / SR,
+            duration_sec=(end_sample - start_sample) / SR,
+            is_visual_active=bool(is_active),
+        )
+
+    for row in rows:
+        cid = row['segment_id']
+        vid = row['video_id']
+        ced = ced_map.get(cid)
+        cut_frame = None
+        if row.get('is_visual_active') and ced and 'ced_speech_windows' in ced and 'ced_music_windows' in ced:
+            f0 = row['start_sample'] // FRAME
+            f1 = math.ceil(row['end_sample'] / FRAME)
+            cut_frame = find_ced_scene_split_frame(
+                ced['ced_speech_windows'], ced['ced_music_windows'], caches[vid]['scores'], f0, f1
+            )
+        if cut_frame is not None:
+            cut_sample = cut_frame * FRAME
+            assert row['start_sample'] < cut_sample < row['end_sample'], (cid, cut_sample, row)
+            left = _emit(row, row['start_sample'], cut_sample, True)
+            right = _emit(row, cut_sample, row['end_sample'], True)
+            new_rows.extend([left, right])
+            rescan_rows.extend([left, right])
+        else:
+            copied = _emit(row, row['start_sample'], row['end_sample'], row.get('is_visual_active', True))
+            new_rows.append(copied)
+            unchanged_old_to_new[cid] = copied['segment_id']
+
+    for ordinal, r in enumerate(new_rows, 1):
+        r['ordinal'] = ordinal
+    return new_rows, unchanged_old_to_new, rescan_rows

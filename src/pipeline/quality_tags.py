@@ -21,7 +21,7 @@ DROP_FLAGS = (
     'speaker_mismatch_dropped',
     'singing_unverified_dropped',
 )
-INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute', 'live_singing_vocal')
+INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute', 'live_singing_vocal', 'truncation_auto_repaired')
 
 # severity in {'pass' (good/fixed), 'info' (neutral reference), 'bad' (hard issue -> review), 'drop' (auto-dropped)}.
 TAG_META_ZH = {
@@ -44,6 +44,7 @@ TAG_META_ZH = {
     'multi_speaker_separated': ('已做多人视听分离', 'pass'),
     'campp_partial_mute': ('已自动切除背景原唱', 'pass'),
     'live_singing_vocal': ('主播清唱提取', 'pass'),
+    'truncation_auto_repaired': ('已自动补全切字', 'pass'),
 }
 
 TIER_META_ZH = {

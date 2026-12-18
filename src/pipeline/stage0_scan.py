@@ -406,6 +406,8 @@ def ced_scan(models, waves):
             values = group[:, config.label2id[label]]
             record['ced_' + name] = float(values.mean())
             record['ced_' + name + '_max'] = float(values.max())
+            if name in ('speech', 'music'):
+                record['ced_' + name + '_windows'] = [round(float(v), 4) for v in values]
         results.append(record)
     return results
 

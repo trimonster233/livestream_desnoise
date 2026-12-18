@@ -62,6 +62,17 @@ SING_ANCHOR_MIN_DEN_ASD_P90 = 1.0
 SING_ANCHOR_MIN_SING_SIM = 0.55
 SING_ANCHOR_MIN_SPEECH_SIM = 0.15
 
+# Closed-loop SenseVoice+CAM++ boundary truncation auto-repair (Stage 2d, pre-stitch).
+REPAIR_MAX_FRAMES = 20        # 0.80 s max onset/offset extension
+REPAIR_MAX_GAP_FRAMES = 3     # bridge up to 120 ms consonant stop closures (e.g. '通宵')
+REPAIR_SCORE_GUARD = -2.5     # block extreme closed-mouth frames while allowing lag on verified chopped words
+REPAIR_MARGIN_FRAMES = 2      # 80 ms outer cushion
+REPAIR_SPEECH_FLOOR_DB = -58.0
+REPAIR_SPEECH_DROP_DB = 22.0
+REPAIR_FADE_MS = 40.0
+REPAIR_BOUNDARY_MIN_SIM = 0.38
+REPAIR_LONG_SPAN_MIN_SIM = 0.28
+
 
 def detect_voiced_islands(
     audio: np.ndarray,
@@ -717,6 +728,231 @@ def _onset_window_audio(ungated_seg: np.ndarray, clean_mono: np.ndarray, sr: int
         mask[max(0, isl['start_frame'] - pre):min(n_frames, isl['end_frame'] + post)] = True
     gain = smooth_mask_gain(mask, n_samples, sr, fps=FPS, fade_ms=20.0, floor_db=None)
     return (ungated_seg * gain).astype(np.float32, copy=False)
+
+
+def extend_truncated_boundary(
+    clean_mono: np.ndarray,
+    ungated_mono: np.ndarray,
+    den_scores: np.ndarray,
+    *,
+    repair_onset: bool,
+    repair_offset: bool,
+    sr: int = SR,
+    fps: int = FPS,
+) -> tuple[np.ndarray | None, int, int, int, int]:
+    """Extend a gated segment's onset/offset along contiguous voiced ungated frames without altering internal mutes.
+
+    Returns (candidate_mono | None, onset_added_frames, offset_added_frames, new_lo_frame, new_hi_frame).
+    """
+    assert clean_mono.ndim == 1 and ungated_mono.shape == clean_mono.shape, (clean_mono.shape, ungated_mono.shape)
+    step = sr // fps
+    n_samples = len(clean_mono)
+    n_frames = math.ceil(n_samples / step)
+    assert len(den_scores) == n_frames, (len(den_scores), n_frames)
+    if not (repair_onset or repair_offset) or not clean_mono.any():
+        return None, 0, 0, 0, 0
+
+    cl_db = frame_rms_db(clean_mono, sr, fps)
+    active = cl_db > -65.0
+    if not active.any():
+        return None, 0, 0, 0, 0
+    f_first = int(np.flatnonzero(active)[0])
+    f_last = int(np.flatnonzero(active)[-1]) + 1
+    ug_db = frame_rms_db(ungated_mono, sr, fps)
+    speech_thr = max(REPAIR_SPEECH_FLOOR_DB, float(np.median(cl_db[active])) - REPAIR_SPEECH_DROP_DB)
+
+    new_lo, new_hi = f_first, f_last
+    if repair_onset and f_first > 0:
+        limit = max(0, f_first - REPAIR_MAX_FRAMES)
+        gap = 0
+        best = f_first
+        for t in range(f_first - 1, limit - 1, -1):
+            if float(den_scores[t]) <= REPAIR_SCORE_GUARD:
+                break
+            if float(ug_db[t]) > speech_thr:
+                best = t
+                gap = 0
+            else:
+                gap += 1
+                if gap > REPAIR_MAX_GAP_FRAMES:
+                    break
+        if best < f_first:
+            new_lo = max(0, best - REPAIR_MARGIN_FRAMES)
+
+    if repair_offset and f_last < n_frames:
+        limit = min(n_frames, f_last + REPAIR_MAX_FRAMES)
+        gap = 0
+        best = f_last
+        for t in range(f_last, limit):
+            if float(den_scores[t]) <= REPAIR_SCORE_GUARD:
+                break
+            if float(ug_db[t]) > speech_thr:
+                best = t + 1
+                gap = 0
+            else:
+                gap += 1
+                if gap > REPAIR_MAX_GAP_FRAMES:
+                    break
+        if best > f_last:
+            new_hi = min(n_frames, best + REPAIR_MARGIN_FRAMES)
+
+    onset_added = f_first - new_lo
+    offset_added = new_hi - f_last
+    if onset_added == 0 and offset_added == 0:
+        return None, 0, 0, f_first, f_last
+
+    out = clean_mono.astype(np.float32, copy=True)
+    fade_n = max(1, round(sr * REPAIR_FADE_MS / 1000.0))
+
+    if onset_added > 0:
+        # Splice ungated onset up to f_first + 2 frames (overwriting old gate fade-in) and crossfade into clean.
+        splice_end = min(n_samples, (f_first + 2) * step)
+        splice_start = new_lo * step
+        seg = ungated_mono[splice_start:splice_end].astype(np.float32, copy=True)
+        if new_lo > 0:
+            fn = min(fade_n, len(seg))
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fn, dtype=np.float32)))
+            seg[:fn] *= ramp
+        blend_start = min(f_first * step, splice_end)
+        blend_len = splice_end - blend_start
+        if blend_len > 0:
+            w = np.linspace(0.0, 1.0, blend_len, dtype=np.float32)
+            seg[blend_start - splice_start:] = (1.0 - w) * seg[blend_start - splice_start:] + w * out[blend_start:splice_end]
+        out[splice_start:splice_end] = seg
+
+    if offset_added > 0:
+        splice_start = max(0, (f_last - 2) * step)
+        splice_end = min(n_samples, new_hi * step)
+        seg = ungated_mono[splice_start:splice_end].astype(np.float32, copy=True)
+        if new_hi < n_frames:
+            fn = min(fade_n, len(seg))
+            ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fn, dtype=np.float32)))
+            seg[-fn:] *= ramp
+        blend_end = min(f_last * step, splice_end)
+        blend_len = blend_end - splice_start
+        if blend_len > 0:
+            w = np.linspace(0.0, 1.0, blend_len, dtype=np.float32)
+            seg[:blend_len] = (1.0 - w) * out[splice_start:blend_end] + w * seg[:blend_len]
+        out[splice_start:splice_end] = seg
+
+    assert out.shape == clean_mono.shape and np.isfinite(out).all()
+    return np.clip(out, -1.0, 1.0), onset_added, offset_added, new_lo, new_hi
+
+
+def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out) -> dict:
+    """Run SenseVoice boundary audit and safely auto-repair verified streamer onset/offset truncations pre-stitch."""
+    from src.eval.eval_nvasr import parse_text
+    from . import stage2_denoise_pool as pool
+    from .router import R0, R4
+
+    results = audit_asr_truncation(sv_model, rows, out)
+    if not rows:
+        return results
+
+    flagged = [
+        row for row in rows
+        if row['route'] != R0 and (
+            results[row['segment_id']]['onset_del_chars'] >= 1
+            or results[row['segment_id']]['offset_del_chars'] >= 2
+        )
+    ]
+    if not flagged:
+        return results
+
+    # Build per-video CAM++ speech anchors only for videos that have flagged speech segments.
+    speech_vids = {r['video_id'] for r in flagged if r['route'] != R4}
+    anchors: dict[str, np.ndarray | None] = {}
+    for vid in speech_vids:
+        anchor_meta, anchor_waves = [], []
+        for row in rows:
+            if row['video_id'] != vid or row['route'] == R4:
+                continue
+            mono = read_span(pool.clean_path(out, row), 0, row['end_sample'] - row['start_sample']).mean(axis=1)
+            for isl in detect_voiced_islands(mono, SR, thr_db=ANCHOR_THR_DB):
+                anchor_meta.append(dict(isl, segment_id=row['segment_id'], ced_speech=row['ced_speech']))
+                anchor_waves.append(_island_wave_16k(mono, SR, isl))
+        if anchor_waves:
+            anchor, _ = build_speaker_anchor(_embed_waves(campp_model, anchor_waves), anchor_meta)
+            anchors[vid] = anchor
+        else:
+            anchors[vid] = None
+
+    refined_dir = out / 'work' / 'refined_asd'
+    for row in flagged:
+        cid, vid = row['segment_id'], row['video_id']
+        old = results[cid]
+        length = row['end_sample'] - row['start_sample']
+        clean_path = pool.clean_path(out, row)
+        clean_mono = read_span(clean_path, 0, length, 1)[:, 0]
+        ctx_lo, ctx_hi = pool.context_bounds(row)
+        ungated_ctx = read_span(pool.ungated_path(out, row), 0, ctx_hi - ctx_lo, 1)[:, 0]
+        ungated_mono = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
+        with np.load(refined_dir / f'{cid}.npz', allow_pickle=False) as z:
+            den_scores = z['denoised_scores']
+
+        cand, onset_add, offset_add, new_lo, new_hi = extend_truncated_boundary(
+            clean_mono, ungated_mono, den_scores,
+            repair_onset=old['onset_del_chars'] >= 1,
+            repair_offset=old['offset_del_chars'] >= 2,
+        )
+        if cand is None:
+            continue
+
+        # CAM++ speaker safety gate for speech routes so non-target singers/guests are never pulled back in.
+        if row['route'] != R4 and anchors.get(vid) is not None:
+            anchor = anchors[vid]
+            n_frames = len(den_scores)
+            f_first = new_lo + onset_add
+            f_last = new_hi - offset_add
+            checks = []
+            if onset_add > 0:
+                checks.append((new_lo, min(n_frames, f_first + 15), new_lo, f_first))
+            if offset_add > 0:
+                checks.append((max(0, f_last - 15), new_hi, f_last, new_hi))
+            safe = True
+            for b0, b1, s0, s1 in checks:
+                b_sim = float((_embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=b0, end_frame=b1))]) @ anchor)[0])
+                if b_sim < REPAIR_BOUNDARY_MIN_SIM:
+                    safe = False
+                    break
+                if s1 - s0 >= 15:
+                    s_sim = float((_embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=s0, end_frame=s1))]) @ anchor)[0])
+                    if s_sim < REPAIR_LONG_SPAN_MIN_SIM:
+                        safe = False
+                        break
+            if not safe:
+                continue
+
+        # Re-verify with SenseVoice: accept only if truncation strictly decreases without hurting the other edge.
+        cand_16k = resample_audio(cand, SR, EVAL_16K_SR)
+        pred_cand, = sv_model.generate(input=cand_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
+        parsed_cand = parse_text(cid, '', pred_cand['text'])
+        new_diff = compute_boundary_truncation(old['sv_window_text'], parsed_cand['sv_clean_text'])
+        improved = (
+            new_diff['onset_del_chars'] <= old['onset_del_chars']
+            and new_diff['offset_del_chars'] <= old['offset_del_chars']
+            and (
+                new_diff['onset_del_chars'] < old['onset_del_chars']
+                or new_diff['offset_del_chars'] < old['offset_del_chars']
+            )
+        )
+        if not improved:
+            continue
+
+        assert validate_waveform(cand, SR, length / SR) == 0., cid
+        sf.write(clean_path, cand, SR, subtype='PCM_16')
+        saved = read_span(clean_path, 0, length, 1)
+        assert sf.info(clean_path).frames == length and sf.info(clean_path).subtype == 'PCM_16' and saved.any(), clean_path
+        results[cid] = dict(
+            sv_clean_text=parsed_cand['sv_clean_text'],
+            sv_clean_events=parsed_cand['sv_events'],
+            sv_window_text=old['sv_window_text'],
+            truncation_repaired=True,
+            repaired_onset_frames=int(onset_add),
+            repaired_offset_frames=int(offset_add),
+            **new_diff,
+        )
+    return results
 
 
 def audit_asr_truncation(sv_model, rows: list[dict], out) -> dict:

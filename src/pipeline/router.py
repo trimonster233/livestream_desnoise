@@ -16,6 +16,7 @@ LIVE_SING_MIN_ASD_MEAN = 0.0
 LIVE_SING_MIN_OPENED_ASD_MEAN = 0.35
 LIVE_SING_DIAR0_MIN_ASD_MEAN = 0.80
 LIVE_SING_MIN_SEED_FRAMES = 25
+LIVE_SING_MAX_SPEECH_WIN = 0.45
 
 
 def route_segment(row):
@@ -30,12 +31,13 @@ def route_segment(row):
     if diar_spk is not None and (type(diar_spk) is not int or diar_spk < 0):
         raise ValueError(f"{row.get('segment_id')}: diarizen_est_speakers={diar_spk}")
     speech, music, singing = row['ced_speech'], row['ced_music'], row['ced_singing']
+    speech_max = row.get('ced_speech_max', speech)
     diar, visual = row['diarizen_overlap_ratio'], row['visual_overlap_ratio']
     flags = []
     if row['valid_seed_ratio'] < 0.02:
         route = NO_LIP
         flags.append('no_target_lip_activity')
-    elif speech < 0.30 and (music >= 0.20 or singing >= 0.015):
+    elif speech < 0.30 and speech_max < LIVE_SING_MAX_SPEECH_WIN and (music >= 0.20 or singing >= 0.015):
         asd_mean = row.get('asd_score_mean', -1.0)
         opened_asd_mean = row.get('opened_asd_score_mean', asd_mean)
         if (

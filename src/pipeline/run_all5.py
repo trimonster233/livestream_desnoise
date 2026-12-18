@@ -25,7 +25,7 @@ from src.denoise.contract import get_git_commit
 from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
 from . import speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
 from .router import KEEP, NO_LIP, R0, R1, R2, R3, R4, ROUTES, SINGING, route_segment
-from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, split_timeline_from_asd, wav_path, video_path
+from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, split_ced_scene_transitions, split_timeline_from_asd, wav_path, video_path
 
 GPUS = (0, 1, 2, 3)
 ALL_GPUS = (0, 1, 2, 3, 4, 5, 6, 7)
@@ -141,6 +141,8 @@ def execute(kind, model, rows, out):
         return verify.verify_all_speakers(model[1], rows, out)
     if kind == 'audit_asr':
         return verify.audit_asr_truncation(model[0], rows, out)
+    if kind == 'audit_repair_asr':
+        return verify.audit_and_repair_asr_truncation(model[0], model[1], rows, out)
     if kind in ('diarizen', 'history'):
         return scan.diar_scan(model, rows)
     if kind == 'audit':
@@ -169,17 +171,21 @@ def worker(path):
         path.with_suffix('.ready').touch()
         for line in sys.stdin:
             command = line.strip()
+            exec_kind = command
             if command == 'history' and kind == 'diarizen':
                 rows = phase1.read(path.parent / 'history_rows.json')
+            elif command == 'rescan_split' and kind in ('ced', 'sense', 'diarizen'):
+                rows = phase1.read(path.parent / 'split_rows.json')
+                exec_kind = kind
             elif command == 'verify_speaker' and kind == 'sense':
                 rows = phase1.read(path.parent / 'verify_rows.json')
-            elif command in ('audit', 'audit_asr') and kind in ('ced', 'sense'):
+            elif command in ('audit', 'audit_asr', 'audit_repair_asr') and kind in ('ced', 'sense'):
                 rows = phase1.read(path.parent / 'audit_rows.json')
             elif command != kind:
                 raise ValueError((path, command))
             torch.cuda.reset_peak_memory_stats()
             start = monotonic()
-            result = execute(command, model, rows, out)
+            result = execute(exec_kind, model, rows, out)
             torch.cuda.synchronize()
             end = monotonic()
             record = dict(kind=command, gpu=gpu, ready=ready, start=start, end=end, count=len(rows),
@@ -836,6 +842,23 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
             ]
             phase_a, resident, times['audio_wall'] = run_phase(stack, out, audio_jobs, gpus=gpus)
             features = [r['result'] for r in phase_a]
+            # Split >14 s active runs at sharp CED speech <-> music-only cliffs so speech never hides in R4.
+            caches_0 = {vid: scan.load_cache(out, vid) for vid in videos}
+            rows, unchanged_map, rescan_rows = split_ced_scene_transitions(rows, features[0], caches_0)
+            if rescan_rows:
+                t_rescan = monotonic()
+                phase1.save(work / 'split_rows.json', rescan_rows)
+                for key in ('ced', 'sense', 'diarizen'):
+                    resident[key].send('rescan_split')
+                split_recs = [resident[key].receive('rescan_split') for key in ('ced', 'sense', 'diarizen')]
+                merged_features = []
+                for old_feat, srec in zip(features, split_recs, strict=True):
+                    remapped = {new_id: old_feat[old_id] for old_id, new_id in unchanged_map.items() if old_id in old_feat}
+                    remapped.update(srec['result'])
+                    merged_features.append(remapped)
+                features = merged_features
+                times['audio_wall'] += monotonic() - t_rescan
+                print(f'CED scene-transition split: {len(rescan_rows) // 2} long segment(s) split and rescanned.', flush=True)
         else:
             phase_a, resident, times['audio_wall'], features = [], {}, 0., []
         times['scan_wall'] = times['visual_wall'] + times['audio_wall']
@@ -926,9 +949,25 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                 elif (sp['muted_islands'] > 0 or sp.get('sub_muted_spans')) and 'campp_partial_mute' not in updated['flags']:
                     updated['flags'].append('campp_partial_mute')
             final_routed.append(updated)
-        write_rows(out / 'final_routed.jsonl', final_routed)
         final_kept = [r for r in final_routed if r['route'] in KEEP]
         write_rows(work / 'clean_checks.jsonl', completed_s2)
+
+        # Stage 2d: Closed-loop SenseVoice+CAM++ boundary truncation audit & safe auto-repair BEFORE stitching!
+        if final_kept and 'sense' in resident:
+            phase1.save(work / 'audit_rows.json', final_kept)
+            resident['sense'].send('audit_repair_asr')
+            audit_asr_rec = resident['sense'].receive('audit_repair_asr')
+            asr_map = audit_asr_rec['result']
+            repaired_ids = [cid for cid, rec in asr_map.items() if rec.get('truncation_repaired')]
+            if repaired_ids:
+                rep_set = set(repaired_ids)
+                for row in final_routed:
+                    if row['segment_id'] in rep_set and 'truncation_auto_repaired' not in row['flags']:
+                        row['flags'].append('truncation_auto_repaired')
+                print(f'Stage 2d auto-repaired boundary truncation on {len(repaired_ids)} segment(s): {repaired_ids}', flush=True)
+        else:
+            audit_asr_rec, asr_map = None, {}
+        write_rows(out / 'final_routed.jsonl', final_routed)
 
         start = monotonic()
         tracks = stitch(out, final_routed, videos=videos)
@@ -936,15 +975,12 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         times['through_stitch'] = monotonic() - PROCESS_START
         print(f"Stitched and reloaded {len(videos)} track(s) in {times['through_stitch']:.3f} s. Starting independent audit.", flush=True)
 
-        # Independent audit: run CED+Audiobox (GPU 0) and SenseVoice onset-truncation (GPU 1) in parallel!
+        # Independent CED+Audiobox audit on the final (post-Stage2d) clean segments, reusing asr_map.
         start = monotonic()
         if final_kept and 'ced' in resident and 'sense' in resident:
             phase1.save(work / 'audit_rows.json', final_kept)
             resident['ced'].send('audit')
-            resident['sense'].send('audit_asr')
             audit_model = resident['ced'].receive('audit')
-            audit_asr_rec = resident['sense'].receive('audit_asr')
-            asr_map = audit_asr_rec['result']
             calibration, audit = scan.audit_frames(final_kept, out, audit_model['result'])
             for entry in audit:
                 cid = entry['segment_id']
@@ -955,7 +991,7 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                 entry['training_tier'] = verdict['training_tier']
                 entry['hard_issues'] = verdict['hard_issues']
         else:
-            audit_model, audit_asr_rec, calibration, audit = None, None, {}, []
+            audit_model, calibration, audit = None, {}, []
         write_rows(out / 'quality_audit.jsonl', audit)
         verify.write_training_manifest(out)
         times['audit'] = monotonic() - start

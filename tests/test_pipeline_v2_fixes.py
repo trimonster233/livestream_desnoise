@@ -16,7 +16,7 @@ from src.denoise.asd_gate import (
     stabilize_crops,
 )
 from src.pipeline.router import R0, R1, R2, R3, R4, SINGING, route_segment
-from src.pipeline.segmenter import FRAME, SR, split_timeline_from_asd
+from src.pipeline.segmenter import FRAME, SR, find_ced_scene_split_frame, split_ced_scene_transitions, split_timeline_from_asd
 from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
@@ -24,6 +24,7 @@ from src.pipeline.speaker_verify import (
     compute_boundary_truncation,
     detect_voiced_islands,
     evaluate_audit_alerts,
+    extend_truncated_boundary,
     find_mixed_island_mute_spans,
     mute_frame_spans,
     mute_rejected_islands,
@@ -477,4 +478,65 @@ def test_build_spotcheck_page_with_full_videos_timeline(tmp_path):
     page = build_spotcheck_page(tmp_path)
     html = page.read_text(encoding="utf-8")
     assert "full-video-workbench" in html and "fv-timeline" in html and "full_media/demo/video.mp4" in html
+
+
+def test_ced_scene_split_and_r4_speech_max_guard():
+    # s3_xinyi_0002 profile: 28 s run with speech in [15..25 s] and pop music-only in [25..39 s]
+    sp_wins = [0.17, 0.29, 0.60, 0.65, 0.65, 0.60, 0.11, 0.05, 0.12, 0.02, 0.01, 0.01, 0.01]
+    mu_wins = [0.64, 0.36, 0.20, 0.23, 0.29, 0.36, 0.58, 0.62, 0.60, 0.66, 0.76, 0.76, 0.79]
+    n_frames = 28 * FPS
+    scores = np.full(n_frames + 300, 1.2, dtype=np.float32)
+    scores[300 + 340] = -0.3  # valley right around 13.6 s into segment (~24.8 s)
+    cut = find_ced_scene_split_frame(sp_wins, mu_wins, scores, 300, 300 + n_frames)
+    assert cut == 300 + 340
+
+    # Pure singing (no speech windows) must NEVER split!
+    assert find_ced_scene_split_frame([0.01] * 11, [0.80] * 11, scores, 300, 300 + 25 * FPS) is None
+    # Pure speech (no music-only block) must NEVER split!
+    assert find_ced_scene_split_frame([0.75] * 11, [0.15] * 11, scores, 300, 300 + 25 * FPS) is None
+
+    # split_ced_scene_transitions preserves sample-exact timeline and reports rescan_rows
+    row_long = dict(video_id="s3", segment_id="s3_0001", start_sample=300 * FRAME,
+                    end_sample=(300 + n_frames) * FRAME, total_samples=(300 + n_frames) * FRAME,
+                    start_sec=12.0, end_sec=40.0, duration_sec=28.0, is_visual_active=True)
+    ced_map = {"s3_0001": dict(ced_speech_windows=sp_wins, ced_music_windows=mu_wins)}
+    new_rows, unchanged, rescan = split_ced_scene_transitions([row_long], ced_map, {"s3": dict(scores=scores)})
+    assert len(new_rows) == 2 and len(rescan) == 2 and unchanged == {}
+    assert new_rows[0]["end_sample"] == new_rows[1]["start_sample"] == (300 + 340) * FRAME
+
+    # ced_speech_max >= 0.45 (s5_sing_0006 profile) must NEVER route to R4_SINGING_VOCAL!
+    r_hybrid = route_segment(dict(
+        segment_id="s5_sing_0006", valid_seed_ratio=0.50, asd_score_mean=0.90, opened_asd_score_mean=1.20,
+        face_present_ratio=1.0, room_face_count=1, visual_overlap_ratio=0.0, diarizen_overlap_ratio=0.0,
+        diarizen_est_speakers=1, ced_speech=0.27, ced_speech_max=0.64, ced_music=0.55, ced_singing=0.01, sv_has_bgm=True,
+    ))
+    assert r_hybrid["route"] == R2 and r_hybrid["content_type"] == "speech"
+
+
+def test_extend_truncated_boundary_recovers_onset_and_stop_closure_offset_preserving_internal_mute():
+    n_frames = 100  # 4.0 s
+    n_samples = n_frames * FRAME
+    t = np.arange(n_samples, dtype=np.float32) / SR
+    ug = (0.1 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+    # Silence outside [10..86), plus an 80 ms (2-frame) consonant stop closure at [75..77) before offset word [77..86)
+    ug[:10 * FRAME] = 0.0
+    ug[75 * FRAME:77 * FRAME] = 0.0
+    ug[86 * FRAME:] = 0.0
+    # Clean was truncated to [20..75) and had an internal CAM++ muted island at [40..50)
+    cln = ug.copy()
+    cln[:20 * FRAME] = 0.0
+    cln[40 * FRAME:50 * FRAME] = 0.0
+    cln[75 * FRAME:] = 0.0
+    den_scores = np.full(n_frames, -1.7, dtype=np.float32)  # below -1.5 but above -2.5 repair guard
+    den_scores[20:75] = 1.5
+
+    cand, on_add, off_add, new_lo, new_hi = extend_truncated_boundary(
+        cln, ug, den_scores, repair_onset=True, repair_offset=True
+    )
+    assert cand is not None and on_add >= 10 and off_add >= 11
+    assert new_lo <= 10 and new_hi >= 86
+    # Recovered onset [11..19) and offset [78..85) now have strong signal, while internal CAM++ mute [41..49) stays zero!
+    assert np.abs(cand[12 * FRAME:18 * FRAME]).max() > 0.05
+    assert np.abs(cand[78 * FRAME:85 * FRAME]).max() > 0.05
+    assert not cand[41 * FRAME:49 * FRAME].any()
 
