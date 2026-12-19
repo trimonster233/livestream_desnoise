@@ -14,8 +14,16 @@ from src.denoise.runners import av_tse_runner as av, sr48k_runner as sr48
 from src.denoise.runners.clearervoice_runner import overlap_add
 from src.denoise.runners.urgent26_runner import OVERLAP_SEC, FLOW_STEPS
 from .router import R0, R1, R2, R3, R4
-from .segmenter import FRAME, SR, read_span, wav_path
-from .stage0_scan import BACKTRACK_GATE, BLOCK_FRAMES, GATE, frame_slice, load_cache
+from .segmenter import FRAME, SR, cohost_max_scores, read_span, wav_path
+from .stage0_scan import (
+    BACKTRACK_GATE,
+    BLOCK_FRAMES,
+    GATE,
+    MULTI_FACE_OVERLAP_GATE,
+    MULTI_FACE_SOLO_GATE,
+    frame_slice,
+    load_cache,
+)
 
 SPEED = {R1: 14.16, R2: 2.35, R3: 1.5, R4: 16.0}
 WORKERS = {R1: 4, R2: 3, R3: 1, R4: 2}
@@ -168,7 +176,14 @@ def save_gated(out, row, audio, cache):
     span = frame_slice(row)
     length = row['end_sample'] - row['start_sample']
     assert audio.dtype == np.float32 and len(audio) == length and np.isfinite(audio).all(), (cid, audio.shape)
-    gated, info = apply_asd_soft_gate(audio, SR, cache['visible'][span], cache['scores'][span], **BACKTRACK_GATE)
+    cohost_sc = cohost_max_scores(cache, span)
+    is_mf_overlap = cohost_sc is not None and (row.get('route') == R3 or row.get('multi_face_state') == 'overlap')
+    gate_cfg = (
+        MULTI_FACE_OVERLAP_GATE if is_mf_overlap
+        else (MULTI_FACE_SOLO_GATE if cohost_sc is not None else BACKTRACK_GATE)
+    )
+    gated, info = apply_asd_soft_gate(audio, SR, cache['visible'][span], cache['scores'][span],
+                                      cohost_scores=cohost_sc, **gate_cfg)
     assert info['valid_seed_frame_count'] == row['valid_seed_frame_count'], (cid, info)
     assert validate_waveform(gated, SR, length / SR) == 0., (cid, gated.shape)
     path = clean_path(out, row)
@@ -177,7 +192,7 @@ def save_gated(out, row, audio, cache):
     sf.write(path, gated, SR, subtype='PCM_16')
     saved = read_span(path, 0, length)
     assert sf.info(path).frames == length and sf.info(path).subtype == 'PCM_16', path
-    assert saved.any() and saved.size == gated.size, (path, saved.shape)
+    assert (saved.any() or row.get('route') == R3) and saved.size == gated.size, (path, saved.shape)
     return dict(segment_id=cid, duration_diff_ms=0., samples=length, channels=saved.shape[1],
                 write_start=start, write_end=monotonic(), **info)
 

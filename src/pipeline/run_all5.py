@@ -25,7 +25,11 @@ from src.denoise.contract import get_git_commit
 from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
 from . import speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
 from .router import KEEP, NO_LIP, R0, R1, R2, R3, R4, ROUTES, SINGING, route_segment
-from .segmenter import ROOT, SR, FPS, FRAME, VIDEOS, read_span, segment_video, split_ced_scene_transitions, split_timeline_from_asd, wav_path, video_path
+from .segmenter import (
+    ROOT, SR, FPS, FRAME, VIDEOS, cohost_panes, read_span, segment_video,
+    split_ced_scene_transitions, split_timeline_from_asd, split_timeline_from_multiface_asd,
+    wav_path, video_path,
+)
 
 GPUS = (0, 1, 2, 3)
 ALL_GPUS = (0, 1, 2, 3, 4, 5, 6, 7)
@@ -38,6 +42,7 @@ METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
 REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037', 'live_0027', 'live_0029', 's3_xinyi_0002')
 REGRESSION_POINTS = (
     ('live', 150.0), ('live', 272.0), ('live', 358.0), ('live', 435.0),
+    ('s1_xiaoyu', 74.0), ('s1_xiaoyu', 178.0), ('s1_xiaoyu', 235.0), ('s1_xiaoyu', 267.0),
     ('s3_xinyi', 28.0), ('s3_xinyi', 422.0),
     ('s5_sing', 210.0), ('s5_sing', 255.0), ('s5_sing', 388.4), ('s5_sing', 392.0), ('s5_sing', 403.0), ('s5_sing', 548.0),
 )
@@ -812,16 +817,24 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         scan.merge_visual(groups, out)
         times['merge'] = monotonic() - start
 
-        # Segment timeline from full-video Light-ASD activity so closed-mouth BGM never dilutes speech/singing.
+        # Segment timeline from full-video Light-ASD activity (dedicated multi-face state machine when co-host panes exist).
         start = monotonic()
         rows = []
         for vid in videos:
             cache = scan.load_cache(out, vid)
-            rows.extend(split_timeline_from_asd(
-                cache['visible'], cache['scores'], int(cache['reference_samples'].item()), vid,
-                high_score=scan.GATE['high_score'], low_score=scan.GATE['low_score'],
-                collar_frames=scan.GATE['collar_frames'], min_seed_frames=scan.GATE['min_seed_frames'],
-            ))
+            total_s = int(cache['reference_samples'].item())
+            if cohost_panes(cache):
+                rows.extend(split_timeline_from_multiface_asd(
+                    cache, total_s, vid,
+                    high_score=scan.GATE['high_score'], low_score=scan.GATE['low_score'],
+                    collar_frames=scan.GATE['collar_frames'], min_seed_frames=scan.GATE['min_seed_frames'],
+                ))
+            else:
+                rows.extend(split_timeline_from_asd(
+                    cache['visible'], cache['scores'], total_s, vid,
+                    high_score=scan.GATE['high_score'], low_score=scan.GATE['low_score'],
+                    collar_frames=scan.GATE['collar_frames'], min_seed_frames=scan.GATE['min_seed_frames'],
+                ))
         for ordinal, row in enumerate(rows, 1):
             row['ordinal'] = ordinal
         times['segment'] = monotonic() - start
@@ -929,9 +942,11 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
             elif cid in speaker_map:
                 sp = speaker_map[cid]
                 updated['campp_muted_islands'] = sp['muted_islands']
+                updated['campp_cohost_muted_islands'] = sp.get('cohost_muted_islands', 0)
                 updated['campp_sub_muted_spans'] = sp.get('sub_muted_spans') or []
                 updated['campp_muted_ratio'] = sp['muted_ratio']
                 updated['campp_post_min_sim'] = sp['post_min_sim']
+                updated['campp_post_min_margin'] = sp.get('post_min_margin')
                 if 'singing_verified_mode' in sp:
                     updated['singing_verified_mode'] = sp['singing_verified_mode']
                     updated['singing_speech_sim'] = sp.get('singing_speech_sim')
@@ -946,8 +961,14 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
                             updated['flags'].append('singing_unverified_dropped')
                     elif 'speaker_mismatch_dropped' not in updated['flags']:
                         updated['flags'].append('speaker_mismatch_dropped')
-                elif (sp['muted_islands'] > 0 or sp.get('sub_muted_spans')) and 'campp_partial_mute' not in updated['flags']:
-                    updated['flags'].append('campp_partial_mute')
+                else:
+                    if sp.get('cohost_muted_islands', 0) > 0:
+                        if 'cohost_speaker_muted' not in updated['flags']:
+                            updated['flags'].append('cohost_speaker_muted')
+                        if row.get('multi_face_state') == 'solo_target' and 'cohost_overlap' not in updated['flags']:
+                            updated['flags'].append('cohost_overlap')
+                    elif (sp['muted_islands'] > 0 or sp.get('sub_muted_spans')) and 'campp_partial_mute' not in updated['flags']:
+                        updated['flags'].append('campp_partial_mute')
             final_routed.append(updated)
         final_kept = [r for r in final_routed if r['route'] in KEEP]
         write_rows(work / 'clean_checks.jsonl', completed_s2)

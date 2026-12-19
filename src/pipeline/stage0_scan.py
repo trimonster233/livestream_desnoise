@@ -16,7 +16,7 @@ from src.denoise.asd_gate import (
 from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
 from src.denoise.runners import av_tse_runner as av
 from src.eval import eval_video_asd as asd
-from .segmenter import FPS, FRAME, SR, VIDEOS, read_span, video_path, wav_path
+from .segmenter import FPS, FRAME, SR, VIDEOS, cohost_max_scores, cohost_panes, read_span, video_path, wav_path
 
 STRIDE, FACE_BATCH, VISUAL_WORKERS = 3, 64, 4
 CED_BATCH, DIAR_BATCH = 32, 8
@@ -29,6 +29,10 @@ GATE = dict(high_score=0.5, low_score=-0.25, min_seed_frames=DEFAULT_MIN_SEED_FR
 BACKTRACK_GATE = dict(GATE, backtrack_max_frames=30, backtrack_right_max_frames=25,
                       backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
                       backtrack_score_guard=-1.5, backtrack_margin_frames=2)
+MULTI_FACE_SOLO_GATE = dict(GATE, backtrack_max_frames=15, backtrack_right_max_frames=10,
+                            backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
+                            backtrack_score_guard=-0.5, backtrack_margin_frames=2)
+MULTI_FACE_OVERLAP_GATE = dict(GATE, collar_frames=4, backtrack_max_frames=0, backtrack_right_max_frames=0)
 
 
 def video_info(path):
@@ -232,17 +236,23 @@ def refine_visual_and_gate(net, rows, out, *, crops_dir=None, cache_root=None):
         span = frame_slice(row)
         visible = cache[vid]['visible'][span]
         raw_scores = cache[vid]['scores'][span]
+        cohost_sc = cohost_max_scores(cache[vid], span)
         assert denoised_scores.shape == raw_scores.shape == visible.shape, (cid, denoised_scores.shape, raw_scores.shape)
 
+        is_mf_overlap = cohost_sc is not None and (row.get('route') == 'R3_AV_OVERLAP' or row.get('multi_face_state') == 'overlap')
         _, _, valid_den = _frame_masks(visible, denoised_scores, GATE['high_score'], GATE['low_score'],
                                        GATE['collar_frames'], GATE['min_seed_frames'])
-        fallback = not valid_den.any() and row['valid_seed_frame_count'] >= GATE['min_seed_frames']
+        fallback = (not is_mf_overlap) and (not valid_den.any()) and row['valid_seed_frame_count'] >= GATE['min_seed_frames']
         gate_scores = np.maximum(raw_scores, denoised_scores) if fallback else denoised_scores
 
         seg_audio = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
         length = row['end_sample'] - row['start_sample']
         assert seg_audio.dtype == np.float32 and len(seg_audio) == length and np.isfinite(seg_audio).all(), cid
-        gated, info = apply_asd_soft_gate(seg_audio, SR, visible, gate_scores, **BACKTRACK_GATE)
+        gate_cfg = (
+            MULTI_FACE_OVERLAP_GATE if is_mf_overlap
+            else (MULTI_FACE_SOLO_GATE if cohost_sc is not None else BACKTRACK_GATE)
+        )
+        gated, info = apply_asd_soft_gate(seg_audio, SR, visible, gate_scores, cohost_scores=cohost_sc, **gate_cfg)
         assert validate_waveform(gated, SR, length / SR) == 0., (cid, gated.shape)
 
         np.savez(refined_dir / f'{cid}.npz', visible=visible, raw_scores=raw_scores,
@@ -297,17 +307,16 @@ def visual_features(row, cache):
                                        GATE['collar_frames'], GATE['min_seed_frames'])
     guests = np.zeros_like(visible)
     count, diagnostics = 1, {}
-    if row['video_id'] == 's1_xiaoyu':
-        for pane in ('upper', 'lower'):
-            seen, values = cache[pane + '_visible'][span], cache[pane + '_scores'][span]
-            assert seen.dtype == np.bool_ and seen.shape == values.shape == seed.shape and np.isfinite(values).all()
-            stable = bool(np.lib.stride_tricks.sliding_window_view(seen, DEFAULT_MIN_SEED_FRAMES).all(1).any())
-            count += int(stable)
-            speaking = seen & (values > GATE['high_score'])
-            diagnostics[pane + '_face_present_ratio'] = float(seen.mean())
-            diagnostics[pane + '_lip_active_ratio'] = float(speaking.mean())
-            if stable:
-                guests |= speaking
+    for pane in cohost_panes(cache):
+        seen, values = cache[pane + '_visible'][span], cache[pane + '_scores'][span]
+        assert seen.dtype == np.bool_ and seen.shape == values.shape == seed.shape and np.isfinite(values).all()
+        stable = bool(np.lib.stride_tricks.sliding_window_view(seen, DEFAULT_MIN_SEED_FRAMES).all(1).any())
+        count += int(stable)
+        speaking = seen & (values > GATE['high_score'])
+        diagnostics[pane + '_face_present_ratio'] = float(seen.mean())
+        diagnostics[pane + '_lip_active_ratio'] = float(speaking.mean())
+        if stable:
+            guests |= speaking
     opened_vis = opened & visible
     return dict(face_present_ratio=float(visible.mean()), multi_face_frames=int(cache['multi'][span].sum()),
                 room_face_count=count, visual_overlap_ratio=float((seed & guests).mean()),

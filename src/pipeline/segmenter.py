@@ -183,6 +183,193 @@ def split_timeline_from_asd(
     return rows
 
 
+MULTI_FACE_COHOST_COLLAR_FRAMES = 4   # +/- 160 ms co-host activity guard
+MULTI_FACE_MERGE_GAP_FRAMES = 15      # 0.60 s max intra-state gap bridge
+MULTI_FACE_MIN_SOLO_FRAMES = 20       # 0.80 s minimum solo slice when bordering overlap
+MULTI_FACE_PAD_FRAMES = 6             # 0.24 s tight padding (never encroaching on co-host speech)
+MULTI_FACE_MIN_VISIBLE_RATIO = 0.05
+
+
+def cohost_panes(cache: dict) -> tuple[str, ...]:
+    """Return sorted non-target pane prefixes with stable visible faces in a Light-ASD cache."""
+    panes = []
+    for key in sorted(cache):
+        if key.endswith('_scores') and key != 'scores':
+            prefix = key[:-len('_scores')]
+            vis_key = f'{prefix}_visible'
+            if vis_key in cache and len(cache[vis_key]) > 0 and float(cache[vis_key].mean()) >= MULTI_FACE_MIN_VISIBLE_RATIO:
+                panes.append(prefix)
+    return tuple(panes)
+
+
+def cohost_max_scores(cache: dict, span: slice | None = None) -> np.ndarray | None:
+    """Return per-frame max visible co-host ASD score (-10.0 when no co-host visible), or None if single-face."""
+    panes = cohost_panes(cache)
+    if not panes:
+        return None
+    out = None
+    for pane in panes:
+        vis = cache[f'{pane}_visible'][span] if span is not None else cache[f'{pane}_visible']
+        sc = cache[f'{pane}_scores'][span] if span is not None else cache[f'{pane}_scores']
+        masked = np.where(vis, sc.astype(np.float32), -10.0)
+        out = masked if out is None else np.maximum(out, masked)
+    return out
+
+
+def split_timeline_from_multiface_asd(
+    cache: dict,
+    total_samples: int,
+    video_id: str,
+    *,
+    high_score: float = DEFAULT_HIGH_SCORE,
+    low_score: float = DEFAULT_LOW_SCORE,
+    collar_frames: int = DEFAULT_COLLAR_FRAMES,
+    min_seed_frames: int = DEFAULT_MIN_SEED_FRAMES,
+    cohost_collar_frames: int = MULTI_FACE_COHOST_COLLAR_FRAMES,
+    merge_gap_frames: int = MULTI_FACE_MERGE_GAP_FRAMES,
+    min_solo_frames: int = MULTI_FACE_MIN_SOLO_FRAMES,
+    pad_frames: int = MULTI_FACE_PAD_FRAMES,
+    max_active_frames: int = ASD_MAX_FRAMES,
+    max_inactive_frames: int = ASD_MAX_FRAMES,
+) -> list[dict]:
+    """Partition a multi-face video into pure solo-target (S1), overlap (S3), and inactive/co-host (S0/S2) segments."""
+    visible, scores = cache['visible'], cache['scores']
+    n_frames = math.ceil(total_samples / FRAME)
+    assert visible.shape == scores.shape == (n_frames,), (video_id, visible.shape, scores.shape, n_frames)
+    assert visible.dtype == np.bool_ and np.isfinite(scores).all(), (video_id, visible.dtype)
+    panes = cohost_panes(cache)
+    assert panes, f'{video_id}: expected multi-face cache with co-host panes'
+
+    t_op, _, t_val = _frame_masks(visible, scores, high_score, low_score, collar_frames, min_seed_frames)
+    t_act = np.zeros(n_frames, dtype=np.bool_)
+    for s, e in _true_runs(t_op):
+        if t_val[s:e].any():
+            t_act[s:e] = True
+
+    o_act = np.zeros(n_frames, dtype=np.bool_)
+    for pane in panes:
+        p_vis, p_sc = cache[f'{pane}_visible'], cache[f'{pane}_scores']
+        assert p_vis.shape == p_sc.shape == (n_frames,), (video_id, pane, p_vis.shape, n_frames)
+        p_op, _, p_val = _frame_masks(p_vis, p_sc, high_score, low_score, cohost_collar_frames, min_seed_frames)
+        for s, e in _true_runs(p_op):
+            if p_val[s:e].any():
+                o_act[s:e] = True
+
+    # Frame labels: 0=inactive (S0/S2), 1=solo_target (S1), 2=overlap (S3).
+    state = np.zeros(n_frames, dtype=np.int8)
+    state[t_act & ~o_act] = 1
+    state[t_act & o_act] = 2
+
+    # Bridge brief <=0.60 s pauses between identical active states without crossing co-host activity for solo.
+    for val_id in (1, 2):
+        runs = _true_runs(state == val_id)
+        for (_, e1), (s2, _) in zip(runs, runs[1:]):
+            if s2 - e1 <= merge_gap_frames and (state[e1:s2] == 0).all():
+                if val_id == 1 and o_act[e1:s2].any():
+                    continue
+                state[e1:s2] = val_id
+
+    # Absorb tiny solo slivers (<0.80 s) bordering overlap into overlap (never contaminate solo with overlap).
+    for s, e in _true_runs(state == 1):
+        if e - s < min_solo_frames:
+            if (s > 0 and state[s - 1] == 2) or (e < n_frames and state[e] == 2):
+                state[s:e] = 2
+
+    # Drop collar-only overlap fragments with fewer than min_seed_frames genuine target seeds.
+    for s, e in _true_runs(state == 2):
+        if int(t_val[s:e].sum()) < min_seed_frames:
+            state[s:e] = 0
+    for s, e in _true_runs(state == 1):
+        if int(t_val[s:e].sum()) < min_seed_frames:
+            state[s:e] = 0
+
+    # Extract contiguous labeled runs [s, e, st] and pad into safe inactive frames only.
+    active_runs: list[list[int]] = []
+    pos = 0
+    while pos < n_frames:
+        st = int(state[pos])
+        nxt = pos + 1
+        while nxt < n_frames and int(state[nxt]) == st:
+            nxt += 1
+        if st > 0:
+            active_runs.append([pos, nxt, st])
+        pos = nxt
+
+    padded: list[list[int]] = []
+    for idx, (s, e, st) in enumerate(active_runs):
+        prev_end = padded[-1][1] if padded else 0
+        next_start = active_runs[idx + 1][0] if idx + 1 < len(active_runs) else n_frames
+        lo = s
+        if s > prev_end:
+            for k in range(1, pad_frames + 1):
+                cand = s - k
+                if cand < prev_end or (st == 1 and o_act[cand]):
+                    break
+                lo = cand
+        hi = e
+        if e < next_start:
+            for k in range(pad_frames):
+                cand = e + k
+                if cand >= next_start or (st == 1 and o_act[cand]):
+                    break
+                hi = cand + 1
+        # Split padding evenly if two separate runs compete for an inactive gap.
+        if padded and lo < padded[-1][1]:
+            mid = (padded[-1][1] + s) // 2
+            padded[-1][1] = mid
+            lo = mid
+        if hi > lo:
+            padded.append([lo, hi, st])
+
+    pieces: list[tuple[int, int, str]] = []
+    pos = 0
+    for s, e, st in padded:
+        if s > pos:
+            cur = pos
+            while s - cur > max_inactive_frames:
+                pieces.append((cur, cur + max_inactive_frames, 'inactive'))
+                cur += max_inactive_frames
+            pieces.append((cur, s, 'inactive'))
+        label = 'solo_target' if st == 1 else 'overlap'
+        cur = s
+        while e - cur > max_active_frames:
+            lo_cut = cur + ASD_MIN_SPLIT_FRAMES
+            hi_cut = min(e - ASD_TAIL_MIN_FRAMES, cur + max_active_frames)
+            cut = cur + max_active_frames if hi_cut <= lo_cut else lo_cut + int(np.argmin(scores[lo_cut:hi_cut]))
+            pieces.append((cur, cut, label))
+            cur = cut
+        pieces.append((cur, e, label))
+        pos = e
+    if pos < n_frames:
+        cur = pos
+        while n_frames - cur > max_inactive_frames:
+            pieces.append((cur, cur + max_inactive_frames, 'inactive'))
+            cur += max_inactive_frames
+        pieces.append((cur, n_frames, 'inactive'))
+
+    rows = []
+    sample_pos = 0
+    for i, (f0, f1, mf_state) in enumerate(pieces, 1):
+        start = f0 * FRAME
+        end = total_samples if i == len(pieces) else min(total_samples, f1 * FRAME)
+        assert start == sample_pos < end <= total_samples and start % FRAME == 0, (video_id, i, start, end, total_samples)
+        sample_pos = end
+        rows.append(dict(
+            video_id=video_id,
+            segment_id=f'{video_id}_{i:04d}',
+            start_sample=start,
+            end_sample=end,
+            total_samples=total_samples,
+            start_sec=start / SR,
+            end_sec=end / SR,
+            duration_sec=(end - start) / SR,
+            is_visual_active=(mf_state != 'inactive'),
+            multi_face_state=mf_state,
+        ))
+    assert sample_pos == total_samples, (video_id, sample_pos, total_samples)
+    return rows
+
+
 CED_SPLIT_MIN_DUR_SEC = 14.0
 CED_SPEECH_WIN_THR = 0.45
 CED_MUSIC_SPEECH_MAX = 0.15
@@ -246,7 +433,7 @@ def split_ced_scene_transitions(
         vid = template['video_id']
         idx = vid_counters.get(vid, 0) + 1
         vid_counters[vid] = idx
-        return dict(
+        rec = dict(
             video_id=vid,
             segment_id=f'{vid}_{idx:04d}',
             start_sample=start_sample,
@@ -257,13 +444,22 @@ def split_ced_scene_transitions(
             duration_sec=(end_sample - start_sample) / SR,
             is_visual_active=bool(is_active),
         )
+        if 'multi_face_state' in template:
+            rec['multi_face_state'] = template['multi_face_state']
+        return rec
 
     for row in rows:
         cid = row['segment_id']
         vid = row['video_id']
         ced = ced_map.get(cid)
         cut_frame = None
-        if row.get('is_visual_active') and ced and 'ced_speech_windows' in ced and 'ced_music_windows' in ced:
+        if (
+            row.get('is_visual_active')
+            and row.get('multi_face_state') != 'overlap'
+            and ced
+            and 'ced_speech_windows' in ced
+            and 'ced_music_windows' in ced
+        ):
             f0 = row['start_sample'] // FRAME
             f1 = math.ceil(row['end_sample'] / FRAME)
             cut_frame = find_ced_scene_split_frame(

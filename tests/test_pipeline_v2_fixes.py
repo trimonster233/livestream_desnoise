@@ -16,7 +16,16 @@ from src.denoise.asd_gate import (
     stabilize_crops,
 )
 from src.pipeline.router import R0, R1, R2, R3, R4, SINGING, route_segment
-from src.pipeline.segmenter import FRAME, SR, find_ced_scene_split_frame, split_ced_scene_transitions, split_timeline_from_asd
+from src.pipeline.segmenter import (
+    FRAME,
+    SR,
+    cohost_max_scores,
+    cohost_panes,
+    find_ced_scene_split_frame,
+    split_ced_scene_transitions,
+    split_timeline_from_asd,
+    split_timeline_from_multiface_asd,
+)
 from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
@@ -25,9 +34,12 @@ from src.pipeline.speaker_verify import (
     detect_voiced_islands,
     evaluate_audit_alerts,
     extend_truncated_boundary,
+    extract_pane_solo_islands,
     find_mixed_island_mute_spans,
+    has_boundary_gate_cut,
     mute_frame_spans,
     mute_rejected_islands,
+    should_reject_cohost_island,
     should_reject_island,
     verify_r4_singing_decisions,
 )
@@ -539,4 +551,106 @@ def test_extend_truncated_boundary_recovers_onset_and_stop_closure_offset_preser
     assert np.abs(cand[12 * FRAME:18 * FRAME]).max() > 0.05
     assert np.abs(cand[78 * FRAME:85 * FRAME]).max() > 0.05
     assert not cand[41 * FRAME:49 * FRAME].any()
+
+
+def test_multiface_segmentation_and_plan_a_routing():
+    # 16 s synthetic multi-face timeline (400 frames):
+    # [0..50): co-host solo (S2); [50..160): target solo (S1); [160..220): overlap (S3);
+    # [220..280): co-host solo (S2); [280..360): target solo (S1); [360..400): all quiet (S0)
+    n_frames = 400
+    total_samples = n_frames * FRAME
+    t_vis = np.ones(n_frames, dtype=np.bool_)
+    t_sc = np.full(n_frames, -1.2, dtype=np.float32)
+    t_sc[50:220] = 1.6
+    t_sc[280:360] = 1.5
+    l_vis = np.ones(n_frames, dtype=np.bool_)
+    l_sc = np.full(n_frames, -1.5, dtype=np.float32)
+    l_sc[0:45] = 3.2
+    l_sc[160:275] = 4.1
+    cache = dict(visible=t_vis, scores=t_sc, lower_visible=l_vis, lower_scores=l_sc)
+    assert cohost_panes(cache) == ("lower",)
+    cmax = cohost_max_scores(cache)
+    assert cmax is not None and cmax.shape == (n_frames,) and float(cmax[180]) > 4.0
+
+    rows = split_timeline_from_multiface_asd(cache, total_samples, "mf_demo")
+    assert rows[0]["start_sample"] == 0 and rows[-1]["end_sample"] == total_samples
+    for a, b in zip(rows, rows[1:]):
+        assert a["end_sample"] == b["start_sample"]
+    states = [r["multi_face_state"] for r in rows if r["is_visual_active"]]
+    assert states == ["solo_target", "overlap", "solo_target"], states
+
+    # Plan A routing: solo_target without audio overlap -> native R1 + multi_face_solo -> clean!
+    base = dict(
+        segment_id="mf_1", valid_seed_ratio=0.70, asd_score_mean=1.2, opened_asd_score_mean=1.4,
+        face_present_ratio=1.0, room_face_count=2, visual_overlap_ratio=0.0, diarizen_overlap_ratio=0.0,
+        diarizen_est_speakers=1, ced_speech=0.75, ced_speech_max=0.85, ced_music=0.12, ced_singing=0.0, sv_has_bgm=False,
+    )
+    r_solo = route_segment(dict(base, multi_face_state="solo_target"))
+    assert r_solo["route"] == R1 and "multi_face_solo" in r_solo["flags"] and "cohost_overlap" not in r_solo["flags"]
+    assert classify_segment_quality(r_solo)["training_tier"] == "clean"
+
+    # Solo with DiariZen overlap conflict -> escalate to R3 + cohost_overlap -> review!
+    r_conflict = route_segment(dict(base, multi_face_state="solo_target", diarizen_overlap_ratio=0.12))
+    assert r_conflict["route"] == R3 and "cohost_overlap" in r_conflict["flags"]
+    assert classify_segment_quality(r_conflict)["training_tier"] == "review"
+
+    # Visual overlap (S3) -> R3 + cohost_overlap -> review (never clean)!
+    r_ov = route_segment(dict(base, multi_face_state="overlap", visual_overlap_ratio=0.40))
+    assert r_ov["route"] == R3 and "cohost_overlap" in r_ov["flags"]
+    verdict = classify_segment_quality(r_ov)
+    assert verdict["training_tier"] == "review" and "多人重叠·建议过滤" in verdict["hard_issues_zh"]
+
+
+def test_asd_gate_cohost_block_and_competitive_speaker_rejection():
+    # Target speaks [20..40), closed [40..80) while co-host speaks strongly [40..80)
+    n_frames = 80
+    n_samples = n_frames * FRAME
+    t = np.arange(n_samples, dtype=np.float32) / SR
+    audio = (0.12 * np.sin(2 * np.pi * 350.0 * t)).astype(np.float32)
+    vis = np.ones(n_frames, dtype=np.bool_)
+    scores = np.full(n_frames, -1.0, dtype=np.float32)
+    scores[20:40] = 1.5
+    cohost = np.full(n_frames, -1.5, dtype=np.float32)
+    cohost[40:80] = 4.2
+
+    # Without cohost_scores (old single-face behavior), collar + backtrack leaks deep into [40..60)
+    gated_old, _ = apply_asd_soft_gate(
+        audio, SR, vis, scores, collar_frames=6, backtrack_max_frames=15, backtrack_right_max_frames=15,
+    )
+    assert np.abs(gated_old[44 * FRAME:52 * FRAME]).max() > 0.05
+
+    # With cohost_scores (new multi-face competitive gate), closed-mouth co-host frames [40..80) are hard-muted!
+    gated_new, info = apply_asd_soft_gate(
+        audio, SR, vis, scores, collar_frames=6, backtrack_max_frames=15, backtrack_right_max_frames=15,
+        cohost_scores=cohost,
+    )
+    assert info["asd_gate_cohost_blocked_frames"] >= 6
+    assert np.abs(gated_new[43 * FRAME:75 * FRAME]).max() < 1e-3
+    assert np.abs(gated_new[25 * FRAME:35 * FRAME]).max() > 0.05
+
+    # Competitive CAM++ margin: s1_xiaoyu_0025 (tgt=0.28, cohost=0.53) rejected; real target (tgt=0.68, cohost=0.35) kept
+    assert should_reject_cohost_island(0.28, 0.53) == (True, "cohost_speaker_mismatch")
+    assert should_reject_cohost_island(0.68, 0.35) == (False, "")
+    assert should_reject_cohost_island(0.22, 0.25) == (False, "")  # low cohost confidence -> handled by standard rule
+
+    # extend_truncated_boundary must stop at cohost_scores >= 0.0
+    cln = audio.copy()
+    cln[40 * FRAME:] = 0.0
+    cand, _, off_add, _, _ = extend_truncated_boundary(
+        cln, audio, scores, repair_onset=False, repair_offset=True, cohost_scores=cohost,
+    )
+    assert cand is None and off_add == 0
+
+    # Zero-cut truncation guard (live_0057 profile): clean == ungated at onset -> False; real cut -> True
+    assert not has_boundary_gate_cut(audio, audio, "onset")
+    assert not has_boundary_gate_cut(audio, audio, "offset")
+    cut_onset = audio.copy()
+    cut_onset[:12 * FRAME] = 0.0
+    assert has_boundary_gate_cut(cut_onset, audio, "onset")
+    assert not has_boundary_gate_cut(cut_onset, audio, "offset")
+
+    # Solo island extractor isolates pure solo runs cleanly
+    solo = extract_pane_solo_islands(audio, vis, scores, [(vis, cohost)])
+    assert len(solo) == 1 and solo[0]["start_frame"] == 20 and solo[0]["end_frame"] == 40
+
 

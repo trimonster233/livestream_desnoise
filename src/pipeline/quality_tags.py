@@ -13,7 +13,7 @@ HARD_ALERTS = (
     'omitted_streamer_speech',
 )
 SOFT_ALERTS = ('high_lip_drop',)
-RISK_FLAGS = ('borderline_singing', 'low_face_coverage')
+RISK_FLAGS = ('borderline_singing', 'low_face_coverage', 'cohost_overlap')
 DROP_FLAGS = (
     'no_target_lip_activity',
     'singing_or_bgm_only',
@@ -21,7 +21,14 @@ DROP_FLAGS = (
     'speaker_mismatch_dropped',
     'singing_unverified_dropped',
 )
-INFO_FLAGS = ('multi_speaker_separated', 'campp_partial_mute', 'live_singing_vocal', 'truncation_auto_repaired')
+INFO_FLAGS = (
+    'multi_speaker_separated',
+    'multi_face_solo',
+    'campp_partial_mute',
+    'cohost_speaker_muted',
+    'live_singing_vocal',
+    'truncation_auto_repaired',
+)
 
 # severity in {'pass' (good/fixed), 'info' (neutral reference), 'bad' (hard issue -> review), 'drop' (auto-dropped)}.
 TAG_META_ZH = {
@@ -32,6 +39,7 @@ TAG_META_ZH = {
     'singing_unverified_dropped': ('清唱核验未通过·疑似原唱/进食', 'drop'),
     'low_face_coverage': ('人脸占比不足(<50%)', 'drop'),
     'borderline_singing': ('强伴唱临界高危', 'bad'),
+    'cohost_overlap': ('多人重叠·建议过滤', 'bad'),
     'low_speaker_sim': ('声纹偏低·疑似残唱/变声', 'bad'),
     'high_music_residual': ('音乐残留偏高', 'bad'),
     'high_singing_residual': ('歌声残留偏高', 'bad'),
@@ -42,7 +50,9 @@ TAG_META_ZH = {
     'omitted_streamer_speech': ('疑似漏句(遮挡)', 'bad'),
     'high_lip_drop': ('停顿偏多(仅供参考)', 'info'),
     'multi_speaker_separated': ('已做多人视听分离', 'pass'),
+    'multi_face_solo': ('多人房单讲直通', 'pass'),
     'campp_partial_mute': ('已自动切除背景原唱', 'pass'),
+    'cohost_speaker_muted': ('已自动切除连麦人声', 'pass'),
     'live_singing_vocal': ('主播清唱提取', 'pass'),
     'truncation_auto_repaired': ('已自动补全切字', 'pass'),
 }

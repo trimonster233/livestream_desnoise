@@ -7,7 +7,7 @@ from time import monotonic
 import numpy as np
 import soundfile as sf
 
-from src.denoise.asd_gate import frame_rms_db, smooth_mask_gain
+from src.denoise.asd_gate import _true_runs, frame_rms_db, smooth_mask_gain
 from src.denoise.contract import EVAL_16K_SR, resample_audio, validate_waveform
 from .quality_tags import (
     DROP_FLAGS,
@@ -20,7 +20,7 @@ from .quality_tags import (
     classify_segment_quality,
     write_training_manifest,
 )
-from .segmenter import FPS, FRAME, SR, read_span, wav_path
+from .segmenter import FPS, FRAME, SR, cohost_max_scores, cohost_panes, read_span, wav_path
 
 ANCHOR_THR_DB = -58.0
 ISLAND_MIN_THR_DB = -72.0
@@ -72,6 +72,18 @@ REPAIR_SPEECH_DROP_DB = 22.0
 REPAIR_FADE_MS = 40.0
 REPAIR_BOUNDARY_MIN_SIM = 0.38
 REPAIR_LONG_SPAN_MIN_SIM = 0.28
+
+# Multi-face full-room competitive CAM++ speaker attribution thresholds.
+COHOST_SOLO_MIN_FRAMES = 15       # 0.60 s minimum pure-solo island for prototype building
+COHOST_SOLO_MIN_TOTAL_SEC = 2.0   # minimum total pure-solo speech to build a co-host anchor
+COHOST_SOLO_FLOOR_DB = -55.0
+COHOST_REJECT_MARGIN = 0.0        # reject island if sim_target - max_cohost_sim < 0.0
+COHOST_MIN_CONF_SIM = 0.40        # co-host anchor must match with >= 0.40 confidence
+COHOST_SLIDE_MARGIN = -0.05       # sliding-window margin inside mixed long islands
+
+# Boundary gate-cut verification to suppress zero-cut ASR jitter false positives (e.g. live_0057).
+GATE_CUT_SPEECH_DB = -58.0
+GATE_CUT_MIN_DROP_DB = 6.0
 
 
 def detect_voiced_islands(
@@ -157,6 +169,120 @@ def should_reject_island(
     if dur_sec >= REJECT_DUR_BLIP and peak_db < ref_med_db - REJECT_BLIP_PEAK_DROP_DB and sim < REJECT_SIM_BLIP:
         return True, 'quiet_non_target_blip'
     return False, ''
+
+
+def should_reject_cohost_island(
+    sim_target: float,
+    max_cohost_sim: float | None,
+    *,
+    margin_thr: float = COHOST_REJECT_MARGIN,
+    min_cohost_sim: float = COHOST_MIN_CONF_SIM,
+) -> tuple[bool, str]:
+    """Reject a voiced island in a multi-face video when a co-host voiceprint beats the target."""
+    if max_cohost_sim is None:
+        return False, ''
+    if max_cohost_sim >= min_cohost_sim and (sim_target - max_cohost_sim) < margin_thr:
+        return True, 'cohost_speaker_mismatch'
+    return False, ''
+
+
+def extract_pane_solo_islands(
+    raw_mono: np.ndarray,
+    pane_vis: np.ndarray,
+    pane_scores: np.ndarray,
+    other_pairs: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    sr: int = SR,
+    fps: int = FPS,
+    min_frames: int = COHOST_SOLO_MIN_FRAMES,
+    floor_db: float = COHOST_SOLO_FLOOR_DB,
+) -> list[dict]:
+    """Extract pure solo-speaking islands for one face pane (active >= 0.5 while all other faces < 0.0)."""
+    n_frames = len(pane_scores)
+    db = frame_rms_db(raw_mono, sr, fps)
+    assert len(db) == n_frames and len(pane_vis) == n_frames, (len(db), n_frames, len(pane_vis))
+    mask = pane_vis & (pane_scores >= 0.5) & (db > floor_db)
+    for o_vis, o_sc in other_pairs:
+        mask &= (~o_vis) | (o_sc < 0.0)
+    islands = []
+    for s, e in _true_runs(mask):
+        if int(e - s) >= min_frames:
+            sl = db[s:e]
+            islands.append(dict(
+                start_frame=int(s),
+                end_frame=int(e),
+                start_sec=float(s) / fps,
+                end_sec=float(e) / fps,
+                dur_sec=float(e - s) / fps,
+                peak_db=float(sl.max()),
+                med_db=float(np.median(sl)),
+                ced_speech=1.0,
+            ))
+    return islands
+
+
+def build_multiface_speaker_bank(
+    campp_model,
+    vid: str,
+    cache: dict,
+) -> tuple[np.ndarray | None, float, dict[str, np.ndarray]]:
+    """Build pure-solo target fallback anchor and per-pane co-host anchors directly from full-video raw audio."""
+    panes = cohost_panes(cache)
+    if not panes:
+        return None, -40.0, {}
+    total_samples = int(cache['reference_samples'].item())
+    raw_mono = read_span(wav_path(vid), 0, total_samples, 2).mean(axis=1)
+    all_panes = {'target': (cache['visible'], cache['scores'])}
+    for p in panes:
+        all_panes[p] = (cache[f'{p}_visible'], cache[f'{p}_scores'])
+
+    raw_target_anchor, raw_ref_db = None, -40.0
+    cohost_anchors: dict[str, np.ndarray] = {}
+    for name, (vis, sc) in all_panes.items():
+        others = [pair for k, pair in all_panes.items() if k != name]
+        isls = extract_pane_solo_islands(raw_mono, vis, sc, others)
+        if sum(x['dur_sec'] for x in isls) < COHOST_SOLO_MIN_TOTAL_SEC:
+            continue
+        embs = _embed_waves(campp_model, [_island_wave_16k(raw_mono, SR, isl) for isl in isls])
+        anc, rdb = build_speaker_anchor(embs, isls)
+        if anc is None:
+            continue
+        if name == 'target':
+            raw_target_anchor, raw_ref_db = anc, rdb
+        else:
+            cohost_anchors[name] = anc
+    return raw_target_anchor, raw_ref_db, cohost_anchors
+
+
+def has_boundary_gate_cut(
+    clean_mono: np.ndarray,
+    ungated_mono: np.ndarray,
+    side: str,
+    *,
+    sr: int = SR,
+    fps: int = FPS,
+    speech_db: float = GATE_CUT_SPEECH_DB,
+    min_drop_db: float = GATE_CUT_MIN_DROP_DB,
+) -> bool:
+    """Return True if ASD gating visibly attenuated audible ungated speech at the onset/offset boundary."""
+    assert side in ('onset', 'offset'), side
+    if not clean_mono.any():
+        return True
+    cl_db = frame_rms_db(clean_mono, sr, fps)
+    ug_db = frame_rms_db(ungated_mono, sr, fps)
+    active = cl_db > -65.0
+    if not active.any():
+        return True
+    n_frames = len(cl_db)
+    if side == 'onset':
+        f0 = int(np.flatnonzero(active)[0])
+        lo, hi = max(0, f0 - REPAIR_MAX_FRAMES), min(n_frames, f0 + 2)
+    else:
+        f1 = int(np.flatnonzero(active)[-1]) + 1
+        lo, hi = max(0, f1 - 2), min(n_frames, f1 + 15)
+    if hi <= lo:
+        return False
+    return bool(((ug_db[lo:hi] > speech_db) & ((ug_db[lo:hi] - cl_db[lo:hi]) >= min_drop_db)).any())
 
 
 def mute_rejected_islands(
@@ -460,8 +586,8 @@ def verify_r4_singing_decisions(
 
 
 def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
-    """Run CAM++ verification per video on gated clean_segments (speech islands + R4 singing anchor)."""
-    from . import stage2_denoise_pool as pool
+    """Run CAM++ verification per video on gated clean_segments (speech islands + multi-face bank + R4 anchor)."""
+    from . import stage0_scan as scan, stage2_denoise_pool as pool
     from .router import R0, R4
 
     if not rows:
@@ -474,8 +600,16 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
     for vid, vrows in by_video.items():
         speech_rows = [r for r in vrows if r['route'] != R4]
         r4_rows = [r for r in vrows if r['route'] == R4]
+        cache_file = out / 'light_asd' / f'{vid}.npz'
+        cache = scan.load_cache(out, vid) if cache_file.is_file() else None
+        is_multiface = bool(cache is not None and cohost_panes(cache))
+        raw_target_anchor, raw_ref_db, cohost_anchors = (
+            build_multiface_speaker_bank(campp_model, vid, cache) if is_multiface else (None, -40.0, {})
+        )
+
         audio_map = {}
         anchor_meta, anchor_waves = [], []
+        solo_anchor_meta, solo_anchor_waves = [], []
         for row in speech_rows:
             cid = row['segment_id']
             path = pool.clean_path(out, row)
@@ -484,24 +618,38 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
             mono = wav.mean(axis=1)
             audio_map[cid] = (path, wav, mono, row)
             for isl in detect_voiced_islands(mono, SR, thr_db=ANCHOR_THR_DB):
-                anchor_meta.append(dict(isl, segment_id=cid, ced_speech=row['ced_speech']))
-                anchor_waves.append(_island_wave_16k(mono, SR, isl))
+                meta_rec = dict(isl, segment_id=cid, ced_speech=row['ced_speech'])
+                wave_16k = _island_wave_16k(mono, SR, isl)
+                anchor_meta.append(meta_rec)
+                anchor_waves.append(wave_16k)
+                if is_multiface and row.get('multi_face_state') == 'solo_target':
+                    solo_anchor_meta.append(meta_rec)
+                    solo_anchor_waves.append(wave_16k)
 
-        if not anchor_waves:
-            anchor, ref_med_db = None, -40.0
+        anchor, ref_med_db = None, -40.0
+        if is_multiface and sum(m['dur_sec'] for m in solo_anchor_meta) >= COHOST_SOLO_MIN_TOTAL_SEC:
+            anchor_embs = _embed_waves(campp_model, solo_anchor_waves)
+            anchor, ref_med_db = build_speaker_anchor(anchor_embs, solo_anchor_meta)
+        elif is_multiface and raw_target_anchor is not None:
+            anchor, ref_med_db = raw_target_anchor, raw_ref_db
+        elif anchor_waves:
+            anchor_embs = _embed_waves(campp_model, anchor_waves)
+            anchor, ref_med_db = build_speaker_anchor(anchor_embs, anchor_meta)
+
+        if anchor is None:
             for row in speech_rows:
                 results[row['segment_id']] = dict(
-                    anchor_ref_db=-40.0, total_islands=0, muted_islands=0, muted_ratio=0.0,
-                    pre_min_sim=None, post_min_sim=None, post_mean_sim=None,
-                    all_muted=not audio_map[row['segment_id']][2].any(),
+                    anchor_ref_db=-40.0, total_islands=0, muted_islands=0, cohost_muted_islands=0,
+                    muted_ratio=0.0, pre_min_sim=None, post_min_sim=None, post_mean_sim=None,
+                    post_min_margin=None, all_muted=not audio_map[row['segment_id']][2].any(),
                     islands=[], omitted_target_islands=[],
                 )
         else:
-            anchor_embs = _embed_waves(campp_model, anchor_waves)
-            anchor, ref_med_db = build_speaker_anchor(anchor_embs, anchor_meta)
             scan_thr_db = max(ISLAND_MIN_THR_DB, ref_med_db - 32.0)
+            cohost_names = list(cohost_anchors.keys())
+            cohost_mat = np.stack([cohost_anchors[k] for k in cohost_names], axis=0) if cohost_names else None
 
-            # Second pass at adaptive low threshold to catch quiet leaked background singing.
+            # Second pass at adaptive low threshold to catch quiet leaked background singing / co-host speech.
             seg_islands = {}
             all_waves = []
             wave_slices = {}
@@ -517,6 +665,7 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
 
             all_embs = _embed_waves(campp_model, all_waves)
             all_sims = (all_embs @ anchor).tolist() if len(all_embs) else []
+            all_cohost_mat = (all_embs @ cohost_mat.T) if (len(all_embs) and cohost_mat is not None) else None
 
             # Precompute island-level rejections and batch sliding-window CAM++ for long kept islands.
             seg_decisions = {}
@@ -530,17 +679,33 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                 isls = seg_islands[cid]
                 s_idx, e_idx = wave_slices[cid]
                 sims = all_sims[s_idx:e_idx]
-                rejected, island_records = [], []
-                for isl, sim in zip(isls, sims, strict=True):
-                    rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
+                c_slice = all_cohost_mat[s_idx:e_idx] if all_cohost_mat is not None else None
+                rejected, island_records, margins = [], [], []
+                for idx_i, (isl, sim) in enumerate(zip(isls, sims, strict=True)):
+                    max_c, best_c, margin = None, '', None
+                    if c_slice is not None:
+                        c_row = c_slice[idx_i]
+                        j_best = int(np.argmax(c_row))
+                        max_c = float(c_row[j_best])
+                        best_c = cohost_names[j_best]
+                        margin = float(sim) - max_c
+                    rej, reason = should_reject_cohost_island(float(sim), max_c)
+                    if not rej:
+                        rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
                     rejected.append(rej)
-                    island_records.append(dict(
+                    margins.append(margin)
+                    rec_isl = dict(
                         start_sec=round(isl['start_sec'], 3), end_sec=round(isl['end_sec'], 3),
                         dur_sec=round(isl['dur_sec'], 3), peak_db=round(isl['peak_db'], 2),
                         med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
                         rejected=bool(rej), reason=reason,
-                    ))
-                seg_decisions[cid] = (sims, rejected, island_records)
+                    )
+                    if max_c is not None:
+                        rec_isl['cohost_sim'] = round(max_c, 4)
+                        rec_isl['cohost_pane'] = best_c
+                        rec_isl['cohost_margin'] = round(margin, 4)
+                    island_records.append(rec_isl)
+                seg_decisions[cid] = (sims, margins, rejected, island_records)
 
                 db_full = frame_rms_db(mono, SR)
                 for isl, rej in zip(isls, rejected, strict=True):
@@ -561,11 +726,20 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                     if w_bounds:
                         slide_jobs.append((cid, is0, is1, w_bounds, w_s0, len(slide_waves), db_full[is0:is1]))
 
-            slide_sims = (_embed_waves(campp_model, slide_waves) @ anchor).tolist() if slide_waves else []
+            slide_embs = _embed_waves(campp_model, slide_waves) if slide_waves else np.zeros((0, 192), dtype=np.float32)
+            slide_sims_arr = (slide_embs @ anchor) if len(slide_embs) else np.zeros((0,), dtype=np.float32)
+            if len(slide_embs) and cohost_mat is not None:
+                slide_cohost_max = (slide_embs @ cohost_mat.T).max(axis=1)
+                cohost_win_bad = (slide_cohost_max >= COHOST_MIN_CONF_SIM) & (
+                    (slide_sims_arr - slide_cohost_max) < COHOST_SLIDE_MARGIN
+                )
+                slide_eff_sims = np.where(cohost_win_bad, -1.0, slide_sims_arr).tolist()
+            else:
+                slide_eff_sims = slide_sims_arr.tolist()
             sub_mutes_by_seg = {row['segment_id']: [] for row in speech_rows}
             for cid, is0, is1, w_bounds, w_s0, w_s1, db_slice in slide_jobs:
                 fmax = np.full(is1 - is0, -1.0, dtype=np.float32)
-                for (ls, le), s_val in zip(w_bounds, slide_sims[w_s0:w_s1], strict=True):
+                for (ls, le), s_val in zip(w_bounds, slide_eff_sims[w_s0:w_s1], strict=True):
                     fmax[ls:le] = np.maximum(fmax[ls:le], s_val)
                 for rs, re_ in find_mixed_island_mute_spans(fmax, db_slice, ref_med_db):
                     sub_mutes_by_seg[cid].append((is0 + rs, is0 + re_))
@@ -574,7 +748,7 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                 cid = row['segment_id']
                 path, wav, mono, _ = audio_map[cid]
                 isls = seg_islands[cid]
-                sims, rejected, island_records = seg_decisions[cid]
+                sims, margins, rejected, island_records = seg_decisions[cid]
                 sub_mutes = sub_mutes_by_seg[cid]
 
                 muted_frames = sum(
@@ -603,17 +777,21 @@ def verify_all_speakers(campp_model, rows: list[dict], out) -> dict:
                         path.unlink(missing_ok=True)
 
                 kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
+                kept_margins = [float(m) for m, rej in zip(margins, rejected, strict=True) if (not rej and m is not None)]
+                cohost_muted = sum(1 for r_isl in island_records if r_isl['reason'] == 'cohost_speaker_mismatch')
                 final_mono = updated.mean(axis=1) if updated.ndim == 2 else updated
                 results[cid] = dict(
                     anchor_ref_db=round(ref_med_db, 2),
                     scan_thr_db=round(scan_thr_db, 2),
                     total_islands=len(isls),
                     muted_islands=int(sum(rejected)),
+                    cohost_muted_islands=int(cohost_muted),
                     sub_muted_spans=[[round(s / FPS, 2), round(e / FPS, 2)] for s, e in sub_mutes],
                     muted_ratio=round(min(1.0, muted_frames / total_frames), 6),
                     pre_min_sim=round(min(sims), 4) if sims else None,
                     post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
                     post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,
+                    post_min_margin=round(min(kept_margins), 4) if kept_margins else None,
                     all_muted=not has_signal,
                     write_start=t_write,
                     write_end=monotonic(),
@@ -737,6 +915,7 @@ def extend_truncated_boundary(
     *,
     repair_onset: bool,
     repair_offset: bool,
+    cohost_scores: np.ndarray | None = None,
     sr: int = SR,
     fps: int = FPS,
 ) -> tuple[np.ndarray | None, int, int, int, int]:
@@ -749,6 +928,8 @@ def extend_truncated_boundary(
     n_samples = len(clean_mono)
     n_frames = math.ceil(n_samples / step)
     assert len(den_scores) == n_frames, (len(den_scores), n_frames)
+    if cohost_scores is not None:
+        assert len(cohost_scores) == n_frames and np.isfinite(cohost_scores).all(), cohost_scores.shape
     if not (repair_onset or repair_offset) or not clean_mono.any():
         return None, 0, 0, 0, 0
 
@@ -769,6 +950,8 @@ def extend_truncated_boundary(
         for t in range(f_first - 1, limit - 1, -1):
             if float(den_scores[t]) <= REPAIR_SCORE_GUARD:
                 break
+            if cohost_scores is not None and float(cohost_scores[t]) >= 0.0:
+                break
             if float(ug_db[t]) > speech_thr:
                 best = t
                 gap = 0
@@ -785,6 +968,8 @@ def extend_truncated_boundary(
         best = f_last
         for t in range(f_last, limit):
             if float(den_scores[t]) <= REPAIR_SCORE_GUARD:
+                break
+            if cohost_scores is not None and float(cohost_scores[t]) >= 0.0:
                 break
             if float(ug_db[t]) > speech_thr:
                 best = t + 1
@@ -842,16 +1027,19 @@ def extend_truncated_boundary(
 def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out) -> dict:
     """Run SenseVoice boundary audit and safely auto-repair verified streamer onset/offset truncations pre-stitch."""
     from src.eval.eval_nvasr import parse_text
-    from . import stage2_denoise_pool as pool
-    from .router import R0, R4
+    from . import stage0_scan as scan, stage2_denoise_pool as pool
+    from .router import R0, R3, R4
 
     results = audit_asr_truncation(sv_model, rows, out)
     if not rows:
         return results
 
+    # Never blindly auto-extend R3 / multi-face overlap segments (risk of pulling co-host speech back in).
     flagged = [
         row for row in rows
-        if row['route'] != R0 and (
+        if row['route'] not in (R0, R3)
+        and row.get('multi_face_state') != 'overlap'
+        and (
             results[row['segment_id']]['onset_del_chars'] >= 1
             or results[row['segment_id']]['offset_del_chars'] >= 2
         )
@@ -859,13 +1047,23 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
     if not flagged:
         return results
 
-    # Build per-video CAM++ speech anchors only for videos that have flagged speech segments.
+    # Build per-video CAM++ speech anchors (plus co-host bank for multi-face videos) only for flagged speech videos.
     speech_vids = {r['video_id'] for r in flagged if r['route'] != R4}
     anchors: dict[str, np.ndarray | None] = {}
+    cohost_banks: dict[str, dict[str, np.ndarray]] = {}
+    caches: dict[str, dict | None] = {}
     for vid in speech_vids:
+        cache_file = out / 'light_asd' / f'{vid}.npz'
+        cache = scan.load_cache(out, vid) if cache_file.is_file() else None
+        caches[vid] = cache
+        is_mf = bool(cache is not None and cohost_panes(cache))
+        raw_t_anc, _, c_ancs = build_multiface_speaker_bank(campp_model, vid, cache) if is_mf else (None, -40.0, {})
+        cohost_banks[vid] = c_ancs
         anchor_meta, anchor_waves = [], []
         for row in rows:
             if row['video_id'] != vid or row['route'] == R4:
+                continue
+            if is_mf and row.get('multi_face_state') != 'solo_target':
                 continue
             mono = read_span(pool.clean_path(out, row), 0, row['end_sample'] - row['start_sample']).mean(axis=1)
             for isl in detect_voiced_islands(mono, SR, thr_db=ANCHOR_THR_DB):
@@ -875,7 +1073,7 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
             anchor, _ = build_speaker_anchor(_embed_waves(campp_model, anchor_waves), anchor_meta)
             anchors[vid] = anchor
         else:
-            anchors[vid] = None
+            anchors[vid] = raw_t_anc
 
     refined_dir = out / 'work' / 'refined_asd'
     for row in flagged:
@@ -889,11 +1087,13 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
         ungated_mono = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
         with np.load(refined_dir / f'{cid}.npz', allow_pickle=False) as z:
             den_scores = z['denoised_scores']
+        cohost_sc = cohost_max_scores(caches[vid], scan.frame_slice(row)) if caches.get(vid) is not None else None
 
         cand, onset_add, offset_add, new_lo, new_hi = extend_truncated_boundary(
             clean_mono, ungated_mono, den_scores,
             repair_onset=old['onset_del_chars'] >= 1,
             repair_offset=old['offset_del_chars'] >= 2,
+            cohost_scores=cohost_sc,
         )
         if cand is None:
             continue
@@ -901,6 +1101,8 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
         # CAM++ speaker safety gate for speech routes so non-target singers/guests are never pulled back in.
         if row['route'] != R4 and anchors.get(vid) is not None:
             anchor = anchors[vid]
+            c_ancs = cohost_banks.get(vid) or {}
+            c_mat = np.stack(list(c_ancs.values()), axis=0) if c_ancs else None
             n_frames = len(den_scores)
             f_first = new_lo + onset_add
             f_last = new_hi - offset_add
@@ -911,13 +1113,17 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
                 checks.append((max(0, f_last - 15), new_hi, f_last, new_hi))
             safe = True
             for b0, b1, s0, s1 in checks:
-                b_sim = float((_embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=b0, end_frame=b1))]) @ anchor)[0])
-                if b_sim < REPAIR_BOUNDARY_MIN_SIM:
+                b_emb = _embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=b0, end_frame=b1))])[0]
+                b_sim = float(b_emb @ anchor)
+                b_cmax = float((b_emb @ c_mat.T).max()) if c_mat is not None else None
+                if b_sim < REPAIR_BOUNDARY_MIN_SIM or should_reject_cohost_island(b_sim, b_cmax)[0]:
                     safe = False
                     break
                 if s1 - s0 >= 15:
-                    s_sim = float((_embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=s0, end_frame=s1))]) @ anchor)[0])
-                    if s_sim < REPAIR_LONG_SPAN_MIN_SIM:
+                    s_emb = _embed_waves(campp_model, [_island_wave_16k(cand, SR, dict(start_frame=s0, end_frame=s1))])[0]
+                    s_sim = float(s_emb @ anchor)
+                    s_cmax = float((s_emb @ c_mat.T).max()) if c_mat is not None else None
+                    if s_sim < REPAIR_LONG_SPAN_MIN_SIM or should_reject_cohost_island(s_sim, s_cmax)[0]:
                         safe = False
                         break
             if not safe:
@@ -928,6 +1134,10 @@ def audit_and_repair_asr_truncation(sv_model, campp_model, rows: list[dict], out
         pred_cand, = sv_model.generate(input=cand_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
         parsed_cand = parse_text(cid, '', pred_cand['text'])
         new_diff = compute_boundary_truncation(old['sv_window_text'], parsed_cand['sv_clean_text'])
+        if new_diff['onset_del_chars'] > 0 and not has_boundary_gate_cut(cand, ungated_mono, 'onset'):
+            new_diff['onset_del_chars'], new_diff['onset_del_text'] = 0, ''
+        if new_diff['offset_del_chars'] > 0 and not has_boundary_gate_cut(cand, ungated_mono, 'offset'):
+            new_diff['offset_del_chars'], new_diff['offset_del_text'] = 0, ''
         improved = (
             new_diff['onset_del_chars'] <= old['onset_del_chars']
             and new_diff['offset_del_chars'] <= old['offset_del_chars']
@@ -986,6 +1196,10 @@ def audit_asr_truncation(sv_model, rows: list[dict], out) -> dict:
         parsed_clean = parse_text(cid, '', pred_clean['text'])
         parsed_win = parse_text(cid, '', pred_win['text'])
         diff = compute_boundary_truncation(parsed_win['sv_clean_text'], parsed_clean['sv_clean_text'])
+        if diff['onset_del_chars'] > 0 and not has_boundary_gate_cut(clean_wav, ungated_seg, 'onset'):
+            diff['onset_del_chars'], diff['onset_del_text'] = 0, ''
+        if diff['offset_del_chars'] > 0 and not has_boundary_gate_cut(clean_wav, ungated_seg, 'offset'):
+            diff['offset_del_chars'], diff['offset_del_text'] = 0, ''
         results[cid] = dict(
             sv_clean_text=parsed_clean['sv_clean_text'],
             sv_clean_events=parsed_clean['sv_events'],

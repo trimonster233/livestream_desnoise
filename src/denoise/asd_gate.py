@@ -63,6 +63,7 @@ def backtrack_speech_boundaries(
     drop_db: float = DEFAULT_BACKTRACK_DROP_DB,
     score_guard: float = DEFAULT_BACKTRACK_SCORE_GUARD,
     margin_frames: int = DEFAULT_BACKTRACK_MARGIN_FRAMES,
+    allowed_extra: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """Extend gate boundaries along continuous voiced denoised speech without crossing silence.
 
@@ -83,6 +84,9 @@ def backtrack_speech_boundaries(
     active_db = float(np.median(frame_db[valid_seed]))
     speech_thr = max(float(floor_db), active_db - float(drop_db))
     allowed_visual = (~visible) | (scores > score_guard)
+    if allowed_extra is not None:
+        assert allowed_extra.shape == (n,) and allowed_extra.dtype == np.bool_, (allowed_extra.shape, allowed_extra.dtype)
+        allowed_visual = allowed_visual & allowed_extra
     voiced = frame_db > speech_thr
 
     extended = keep_frames.copy()
@@ -243,6 +247,8 @@ def apply_asd_soft_gate(
     backtrack_drop_db: float = DEFAULT_BACKTRACK_DROP_DB,
     backtrack_score_guard: float = DEFAULT_BACKTRACK_SCORE_GUARD,
     backtrack_margin_frames: int = DEFAULT_BACKTRACK_MARGIN_FRAMES,
+    cohost_scores: np.ndarray | None = None,
+    cohost_block_thr: float = DEFAULT_HIGH_SCORE,
 ) -> tuple[np.ndarray, dict]:
     """Apply a raised-cosine gate to mono/stereo audio, muting closed regions by default."""
     assert sr > 0 and fps > 0 and sr % fps == 0, (sr, fps)
@@ -252,6 +258,8 @@ def apply_asd_soft_gate(
     n_samples = audio.shape[0]
     expected_frames = math.ceil(n_samples / step)
     assert len(visible) == expected_frames, (len(visible), expected_frames)
+    if cohost_scores is not None:
+        assert cohost_scores.shape == (expected_frames,) and np.isfinite(cohost_scores).all(), cohost_scores.shape
 
     keep_frames, seed, valid_seed = _frame_masks(
         visible, scores, high_score, low_score, collar_frames, min_seed_frames
@@ -259,6 +267,7 @@ def apply_asd_soft_gate(
     backtrack_added = 0
     if backtrack_max_frames > 0 and valid_seed.any() and keep_frames.any():
         db = frame_rms_db(audio, sr, fps)
+        allowed_extra = (cohost_scores < 0.0) if cohost_scores is not None else None
         keep_frames, backtrack_added = backtrack_speech_boundaries(
             keep_frames, visible, scores, valid_seed, db,
             max_left_frames=backtrack_max_frames,
@@ -267,7 +276,15 @@ def apply_asd_soft_gate(
             drop_db=backtrack_drop_db,
             score_guard=backtrack_score_guard,
             margin_frames=backtrack_margin_frames,
+            allowed_extra=allowed_extra,
         )
+
+    cohost_blocked = 0
+    if cohost_scores is not None:
+        # Never allow collar or backtrack to stay open while target mouth is closed/invisible and a co-host speaks.
+        block_mask = (cohost_scores > cohost_block_thr) & ((~visible) | (scores < 0.0))
+        cohost_blocked = int((keep_frames & block_mask).sum())
+        keep_frames = keep_frames & (~block_mask)
 
     gain = smooth_mask_gain(keep_frames, n_samples, sr, fps=fps, fade_ms=fade_ms, floor_db=floor_db)
     gated = audio * gain[:, None] if audio.ndim == 2 else audio * gain
@@ -284,6 +301,7 @@ def apply_asd_soft_gate(
         "asd_gate_floor_db": floor_db,
         "asd_gate_backtrack_max_frames": backtrack_max_frames,
         "asd_gate_backtrack_added_frames": backtrack_added,
+        "asd_gate_cohost_blocked_frames": cohost_blocked,
         "lip_active_ratio": round(float(seed.mean()), 6),
         "valid_seed_frame_count": valid_seed_frame_count,
         "valid_seed_ratio": round(valid_seed_ratio, 6),

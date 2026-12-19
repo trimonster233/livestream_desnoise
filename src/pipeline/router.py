@@ -33,6 +33,7 @@ def route_segment(row):
     speech, music, singing = row['ced_speech'], row['ced_music'], row['ced_singing']
     speech_max = row.get('ced_speech_max', speech)
     diar, visual = row['diarizen_overlap_ratio'], row['visual_overlap_ratio']
+    mf_state = row.get('multi_face_state')
     flags = []
     if row['valid_seed_ratio'] < 0.02:
         route = NO_LIP
@@ -54,6 +55,22 @@ def route_segment(row):
     elif speech < 0.20 and (bgm or music >= 0.10) and diar_spk == 0:
         route = SINGING
         flags.append('singing_or_bgm_only')
+    elif mf_state == 'overlap':
+        route = R3
+        flags.extend(['multi_speaker_separated', 'cohost_overlap'])
+    elif mf_state == 'solo_target':
+        if visual >= 0.02 or diar >= 0.08:
+            route = R3
+            flags.extend(['multi_speaker_separated', 'cohost_overlap'])
+        elif not bgm and music < 0.08 and singing < 0.02:
+            route = R0
+            flags.append('multi_face_solo')
+        elif music >= 0.35 or singing >= 0.08 or (bgm and music >= 0.25 and diar >= 0.10):
+            route = R2
+            flags.append('multi_face_solo')
+        else:
+            route = R1
+            flags.append('multi_face_solo')
     elif (rooms >= 2 and (visual >= 0.05 or diar >= 0.08)) or (rooms == 1 and music < 0.10 and diar >= 0.15):
         route = R3
         flags.append('multi_speaker_separated')
