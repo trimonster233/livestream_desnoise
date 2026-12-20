@@ -1055,7 +1055,10 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
     times['end_to_end'] = monotonic() - PROCESS_START
     phase1.save(out / 'pipeline_report.json', report)
     (out / 'pipeline_report.md').write_text(markdown(report), encoding='utf-8')
-    print(f"Finished in {times['end_to_end']:.3f} s. See {out / 'pipeline_report.md'}", flush=True)
+    from .build_spotcheck_page import build_spotcheck_page
+    page = build_spotcheck_page(out)
+    assert page.is_file() and page.stat().st_size > 0, page
+    print(f"Finished in {times['end_to_end']:.3f} s. See {out / 'pipeline_report.md'} and {page}", flush=True)
 
 
 if __name__ == '__main__':
