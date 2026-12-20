@@ -44,6 +44,8 @@ ONSET_WINDOW_PRE_SEC = 0.80
 ONSET_WINDOW_POST_SEC = 0.40
 
 ALERT_SPEAKER_SIM = 0.35
+ALERT_SPEAKER_MIN_DUR_SEC = 0.45
+ALERT_SPEAKER_SHORT_SIM = 0.25
 ALERT_MUSIC_RESIDUAL = 0.15
 ALERT_SINGING_RESIDUAL = 0.015
 ALERT_INSTRUMENT_RESIDUAL = 0.015
@@ -453,9 +455,22 @@ def evaluate_audit_alerts(record: dict) -> list[str]:
         alerts.append('onset_truncation')
     if asr.get('offset_del_chars', 0) >= 2:
         alerts.append('offset_truncation')
-    post_min_sim = spk.get('post_min_sim')
-    if post_min_sim is not None and post_min_sim < ALERT_SPEAKER_SIM:
-        alerts.append('low_speaker_sim')
+    kept_islands = [isl for isl in (spk.get('islands') or ()) if not isl.get('rejected')]
+    if kept_islands:
+        has_long = any(float(isl.get('dur_sec', 0.0)) >= ALERT_SPEAKER_MIN_DUR_SEC for isl in kept_islands)
+        if any(
+            float(isl['sim']) < (
+                ALERT_SPEAKER_SIM
+                if (float(isl.get('dur_sec', 0.0)) >= ALERT_SPEAKER_MIN_DUR_SEC or not has_long)
+                else ALERT_SPEAKER_SHORT_SIM
+            )
+            for isl in kept_islands
+        ):
+            alerts.append('low_speaker_sim')
+    else:
+        post_min_sim = spk.get('post_min_sim')
+        if post_min_sim is not None and post_min_sim < ALERT_SPEAKER_SIM:
+            alerts.append('low_speaker_sim')
     if record.get('route') == 'R4_SINGING_VOCAL':
         # Pure unaccompanied singing legitimately triggers AudioSet Music/Singing; audit instrument bleed instead.
         if clean.get('ced_instrument', 0.0) >= ALERT_INSTRUMENT_RESIDUAL:

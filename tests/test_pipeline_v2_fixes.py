@@ -654,3 +654,44 @@ def test_asd_gate_cohost_block_and_competitive_speaker_rejection():
     assert len(solo) == 1 and solo[0]["start_frame"] == 20 and solo[0]["end_frame"] == 40
 
 
+def test_low_speaker_sim_alert_exempts_brief_normal_interjections_only():
+    base = dict(route=R2, asr={"clean_chars": 10}, clean={"ced_music": 0.01, "ced_singing": 0.0, "cal_lip_drop": 0.0})
+    # s2_lanlan_0007 profile: 0.24 s '嗯' (sim=0.343) alongside strong 0.77 main island -> no false alert
+    al_ok = evaluate_audit_alerts(dict(base, speaker={
+        "post_min_sim": 0.3433,
+        "islands": [
+            {"dur_sec": 1.40, "sim": 0.773, "rejected": False},
+            {"dur_sec": 0.24, "sim": 0.3433, "rejected": False},
+        ],
+    }))
+    assert "low_speaker_sim" not in al_ok
+
+    # Extreme short non-target blip (sim < 0.25) -> still flagged!
+    al_blip = evaluate_audit_alerts(dict(base, speaker={
+        "post_min_sim": 0.20,
+        "islands": [
+            {"dur_sec": 1.40, "sim": 0.85, "rejected": False},
+            {"dur_sec": 0.32, "sim": 0.20, "rejected": False},
+        ],
+    }))
+    assert "low_speaker_sim" in al_blip
+
+    # Long island >= 0.45 s with sim < 0.35 (s5_sing_0064 profile) -> still flagged!
+    al_long = evaluate_audit_alerts(dict(base, speaker={
+        "post_min_sim": 0.30,
+        "islands": [
+            {"dur_sec": 1.40, "sim": 0.81, "rejected": False},
+            {"dur_sec": 0.48, "sim": 0.30, "rejected": False},
+        ],
+    }))
+    assert "low_speaker_sim" in al_long
+
+    # Only short islands in entire segment (s1_xiaoyu_0028 profile) -> strict 0.35 applies!
+    al_only_short = evaluate_audit_alerts(dict(base, speaker={
+        "post_min_sim": 0.28,
+        "islands": [{"dur_sec": 0.32, "sim": 0.28, "rejected": False}],
+    }))
+    assert "low_speaker_sim" in al_only_short
+
+
+
