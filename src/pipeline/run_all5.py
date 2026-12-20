@@ -1108,7 +1108,11 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         make_full_media(out, videos, gpus=gpus)
         times['pack'] = monotonic() - start
         start = monotonic()
-        if set(VIDEOS).issubset(videos) and 'diarizen' in resident:
+        if (
+            set(VIDEOS).issubset(videos)
+            and 'diarizen' in resident
+            and all((ROOT / 'outputs/manifest' / v / 'segments.jsonl').is_file() for v in VIDEOS)
+        ):
             historical = history_rows()
             phase1.save(work / 'history_rows.json', historical)
             resident['diarizen'].send('history')
