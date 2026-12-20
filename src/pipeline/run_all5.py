@@ -168,6 +168,14 @@ def execute(kind, model, rows, out):
     if kind == 'audit':
         return scan.audit_listeners(model, rows, out)
     batch_size = int(os.environ.get('ALL5_BATCH_SIZE', pool.BATCH))
+    import torch
+    if torch.backends.cudnn.enabled and torch.cuda.is_available():
+        total_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
+        if total_gib < 30.0:
+            # cuDNN fused RNN allocates large workspace on B*T batches; cap per-route batch on <=24 GiB GPUs.
+            cap = {R1: 2, R2: 6, R3: 1}.get(kind)
+            if cap is not None:
+                batch_size = min(batch_size, cap)
     return pool.denoise(kind, model, rows, out, batch_size=batch_size)
 
 
@@ -827,8 +835,8 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
     work.mkdir()
     times = {}
     if low_vram:
-        os.environ['ALL5_BATCH_SIZE'] = '4'
-    vis_w = 1 if low_vram else scan.VISUAL_WORKERS
+        os.environ.setdefault('ALL5_BATCH_SIZE', '4')
+    vis_w = int(os.environ.get('ALL5_VISUAL_WORKERS', '1' if low_vram else str(scan.VISUAL_WORKERS)))
     groups = scan.visual_jobs(videos, gpus=gpus, workers_per_gpu=vis_w)
     visual_jobs = [('visual', gpus[i % len(gpus)], group) for i, group in enumerate(groups)]
     print(f'{out}: videos={videos}, GPUs={gpus}, low_vram={low_vram}. Starting Stage 0a (Visual Light-ASD first).', flush=True)

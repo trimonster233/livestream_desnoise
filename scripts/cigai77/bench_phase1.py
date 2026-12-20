@@ -103,7 +103,13 @@ def compare(output, reference):
 
 def load_enhancer(kind):
     import torch
+    from src.denoise.contract import is_zw_ppu
     from src.denoise.runners import flowsep_runner, urgent26_runner
+
+    use_flow_fp16 = (kind == 'flow') and (not is_zw_ppu()) and os.environ.get('ALL5_FLOW_FP16', '1') != '0'
+    if not is_zw_ppu():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     if kind == 'flow':
         predict = urgent26_runner.load_urgent({'model_id': urgent26_runner.FLOW})
@@ -128,7 +134,12 @@ def load_enhancer(kind):
         wave = torch.from_numpy(audio).cuda()
         lengths = torch.full((len(seeds),), CHUNK, device='cuda', dtype=torch.long)
         if kind == 'flow':
-            result = network.enhance(wave, SR, lengths, N=steps)
+            if use_flow_fp16:
+                with torch.autocast('cuda', dtype=torch.float16):
+                    result = network.enhance(wave, SR, lengths, N=steps)
+                result = result.float()
+            else:
+                result = network.enhance(wave, SR, lengths, N=steps)
         else:
             scale = wave.std(dim=1, keepdim=True)
             spectrum, frames = modules['encoder'](wave / scale, lengths, fs=SR)
