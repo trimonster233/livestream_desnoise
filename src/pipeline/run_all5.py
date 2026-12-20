@@ -23,7 +23,7 @@ import soundfile as sf
 from scripts.cigai77 import bench_phase1 as phase1
 from src.denoise.contract import get_git_commit
 from src.eval.audio_metrics import BUCKETS, EXTRA, MODELS, identifier, read_rows
-from . import speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
+from . import bg_vocal_sep as bgsep, speaker_verify as verify, stage0_scan as scan, stage2_denoise_pool as pool
 from .router import KEEP, NO_LIP, R0, R1, R2, R3, R4, ROUTES, SINGING, route_segment
 from .segmenter import (
     ROOT, SR, FPS, FRAME, VIDEOS, cohost_panes, read_span, segment_video,
@@ -36,7 +36,10 @@ ALL_GPUS = (0, 1, 2, 3, 4, 5, 6, 7)
 MASK = ','.join(map(str, GPUS))
 ENVS = dict(phase1.ENVS, **{R1: phase1.ENVS['tfgridnet'], R2: phase1.ENVS['flow'],
                             R3: phase1.ENVS['flow'], R4: ROOT / '.venv-sep',
-                            'refine_asd': phase1.ENVS['visual']})
+                            'refine_asd': phase1.ENVS['visual'],
+                            'bg_vocal_usef': phase1.ENVS['visual'],
+                            'bg_vocal_sr': phase1.ENVS['flow'],
+                            'bg_vocal_gate': phase1.ENVS['visual']})
 SEED = phase1.SEED
 METRICS = ('ced_music', 'ab_pq', 'ab_pc', 'cal_non_lip_leak', 'cal_lip_drop')
 REGRESSION_IDS = ('live_0024', 'live_0032', 'live_0039', 's3_xinyi_0037', 'live_0027', 'live_0029', 's3_xinyi_0002')
@@ -44,7 +47,7 @@ REGRESSION_POINTS = (
     ('live', 150.0), ('live', 272.0), ('live', 358.0), ('live', 435.0),
     ('s1_xiaoyu', 74.0), ('s1_xiaoyu', 178.0), ('s1_xiaoyu', 235.0), ('s1_xiaoyu', 267.0),
     ('s3_xinyi', 28.0), ('s3_xinyi', 422.0),
-    ('s5_sing', 210.0), ('s5_sing', 255.0), ('s5_sing', 388.4), ('s5_sing', 392.0), ('s5_sing', 403.0), ('s5_sing', 548.0),
+    ('s5_sing', 142.0), ('s5_sing', 210.0), ('s5_sing', 255.0), ('s5_sing', 388.4), ('s5_sing', 392.0), ('s5_sing', 403.0), ('s5_sing', 548.0),
 )
 STITCH_CROSSFADE_HALF = round(0.0075 * SR)  # 7.5 ms each side = 15 ms equal-sum raised-cosine seam crossfade
 INACTIVE_AUDIO_DEFAULTS = dict(
@@ -111,6 +114,8 @@ def load_worker(kind, gpu, rows, work):
         wave = scan.clip16(rows[0])
         scan.ced_scan(model, [wave])
         model['aesthetic'].forward([{'path': torch.from_numpy(wave)[None], 'sample_rate': 16000}])
+    elif kind in ('bg_vocal_usef', 'bg_vocal_sr', 'bg_vocal_gate'):
+        model = None
     elif kind == R4:
         model = pool.load_singing_vocal()
         start, _ = pool.context_bounds(rows[0])
@@ -144,6 +149,16 @@ def execute(kind, model, rows, out):
         return scan.sense_scan(model[0], rows)
     if kind == 'verify_speaker':
         return verify.verify_all_speakers(model[1], rows, out)
+    if kind == 'plan_bg_vocal_sep':
+        return verify.plan_bg_vocal_sep(model[1], rows, out)
+    if kind == 'commit_bg_vocal_sep':
+        return verify.verify_and_commit_bg_vocal_sep(model[0], model[1], rows, out)
+    if kind == 'bg_vocal_usef':
+        return bgsep.run_usef_worker(rows, out)
+    if kind == 'bg_vocal_sr':
+        return bgsep.run_sr_worker(rows, out)
+    if kind == 'bg_vocal_gate':
+        return bgsep.run_gate_worker(rows, out)
     if kind == 'audit_asr':
         return verify.audit_asr_truncation(model[0], rows, out)
     if kind == 'audit_repair_asr':
@@ -184,6 +199,10 @@ def worker(path):
                 exec_kind = kind
             elif command == 'verify_speaker' and kind == 'sense':
                 rows = phase1.read(path.parent / 'verify_rows.json')
+            elif command == 'plan_bg_vocal_sep' and kind == 'sense':
+                rows = phase1.read(path.parent / 'bg_sep_plan_input.json')
+            elif command == 'commit_bg_vocal_sep' and kind == 'sense':
+                rows = phase1.read(path.parent / 'bg_sep_commit_input.json')
             elif command in ('audit', 'audit_asr', 'audit_repair_asr') and kind in ('ced', 'sense'):
                 rows = phase1.read(path.parent / 'audit_rows.json')
             elif command != kind:
@@ -972,6 +991,50 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
             final_routed.append(updated)
         final_kept = [r for r in final_routed if r['route'] in KEEP]
         write_rows(work / 'clean_checks.jsonl', completed_s2)
+
+        # Stage 2c-bis: Selective R2 -> USEF-TFGridNet -> MossFormer2 SR 48k background vocal separation
+        # with SenseVoice + CAM++ anti-deletion guard (runs only on confirmed heavy-BGM multi-vocal R2 segments).
+        if final_kept and 'sense' in resident:
+            t_bgs = monotonic()
+            phase1.save(work / 'bg_sep_plan_input.json', dict(rows=final_kept, speaker_map=speaker_map))
+            resident['sense'].send('plan_bg_vocal_sep')
+            bg_plan = resident['sense'].receive('plan_bg_vocal_sep')['result']
+            bg_cands = bg_plan['candidates']
+            if bg_cands:
+                sep_gpu = gpus[0]
+                run_phase(stack, out, [('bg_vocal_usef', sep_gpu, bg_cands)], gpus=gpus)
+                run_phase(stack, out, [('bg_vocal_sr', sep_gpu, bg_cands)], gpus=gpus)
+                gate_recs, _, _ = run_phase(stack, out, [('bg_vocal_gate', sep_gpu, bg_cands)], gpus=gpus)
+                gate_info_map = {e['segment_id']: e for rec in gate_recs for e in rec['result']}
+                phase1.save(work / 'bg_sep_commit_input.json', dict(candidates=bg_cands, fine_before=bg_plan['fine_before']))
+                resident['sense'].send('commit_bg_vocal_sep')
+                bg_commit = resident['sense'].receive('commit_bg_vocal_sep')['result']
+                accepted_ids = [cid for cid, d in bg_commit['decisions'].items() if d.get('accepted')]
+                for cid, sp_upd in bg_commit['updated_speakers'].items():
+                    speaker_map[cid] = sp_upd
+                acc_set = set(accepted_ids)
+                for row in final_routed:
+                    cid = row['segment_id']
+                    if cid in bg_commit['decisions']:
+                        row['bg_vocal_sep'] = bg_commit['decisions'][cid]
+                    if cid in acc_set:
+                        sp = speaker_map[cid]
+                        row['campp_muted_islands'] = sp['muted_islands']
+                        row['campp_sub_muted_spans'] = sp.get('sub_muted_spans') or []
+                        row['campp_muted_ratio'] = sp['muted_ratio']
+                        row['campp_post_min_sim'] = sp['post_min_sim']
+                        if cid in gate_info_map:
+                            row['asd_refine_fallback'] = gate_info_map[cid]['asd_refine_fallback']
+                            row['asd_backtrack_added_frames'] = gate_info_map[cid]['asd_gate_backtrack_added_frames']
+                            row['bg_vocal_sep_rms_scale'] = gate_info_map[cid]['rms_scale']
+                        if 'bg_vocal_separated' not in row['flags']:
+                            row['flags'].append('bg_vocal_separated')
+                print(
+                    f"Stage 2c-bis background-vocal sep ({monotonic() - t_bgs:.1f} s): "
+                    f"accepted {len(accepted_ids)}/{len(bg_cands)} ({accepted_ids}); "
+                    f"details={bg_commit['decisions']}",
+                    flush=True,
+                )
 
         # Stage 2d: Closed-loop SenseVoice+CAM++ boundary truncation audit & safe auto-repair BEFORE stitching!
         if final_kept and 'sense' in resident:

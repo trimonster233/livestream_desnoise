@@ -1222,3 +1222,216 @@ def audit_asr_truncation(sv_model, rows: list[dict], out) -> dict:
             **diff,
         )
     return results
+
+
+def scan_fine_speaker_purity(
+    mono: np.ndarray,
+    anchor: np.ndarray,
+    ref_med_db: float,
+    campp_model,
+    *,
+    sr: int = SR,
+    fps: int = FPS,
+) -> dict:
+    """Measure fine 0.60 s sliding-window CAM++ similarity over active frames to detect background singing."""
+    from .bg_vocal_sep import BG_VOCAL_HOP_FRAMES, BG_VOCAL_WIN_FRAMES, BG_VOCAL_WIN_SIM_THR
+
+    if not mono.any():
+        return dict(win_n=0, low_wins=0, low_ratio=0.0, mean_sim=None, p10_sim=None)
+    db = frame_rms_db(mono, sr, fps)
+    thr = max(-62.0, float(ref_med_db) - 26.0)
+    n_f = len(db)
+    w_waves = []
+    for ws in range(0, max(1, n_f - BG_VOCAL_WIN_FRAMES + 1), BG_VOCAL_HOP_FRAMES):
+        we = min(n_f, ws + BG_VOCAL_WIN_FRAMES)
+        if float(db[ws:we].max()) > thr and float((db[ws:we] > thr - 6.0).mean()) >= 0.5:
+            w_waves.append(_island_wave_16k(mono, sr, dict(start_frame=ws, end_frame=we)))
+    if not w_waves:
+        return dict(win_n=0, low_wins=0, low_ratio=0.0, mean_sim=None, p10_sim=None)
+    sims = (_embed_waves(campp_model, w_waves) @ anchor).tolist()
+    low_wins = sum(s < BG_VOCAL_WIN_SIM_THR for s in sims)
+    return dict(
+        win_n=len(sims),
+        low_wins=int(low_wins),
+        low_ratio=round(float(low_wins / len(sims)), 4),
+        mean_sim=round(float(np.mean(sims)), 4),
+        p10_sim=round(float(np.percentile(sims, 10)), 4),
+    )
+
+
+def plan_bg_vocal_sep(campp_model, payload: dict, out) -> dict:
+    """Scan single-face R2 heavy-BGM segments for residual background vocals and build 8 s enrollments."""
+    from . import bg_vocal_sep as bgs, stage2_denoise_pool as pool
+    from .router import R0, R1, R2
+
+    rows = payload['rows']
+    speaker_map = payload['speaker_map']
+    sep_dir = out / 'work' / 'bg_vocal_sep'
+    sep_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-filter to videos that even have a single-face R2 diarizen>=2 BGM segment.
+    pre_cands = [
+        r for r in rows
+        if r.get('route') == R2
+        and r.get('room_face_count', 1) == 1
+        and int(r.get('diarizen_est_speakers') or 0) >= 2
+        and (float(r.get('ced_music') or 0.0) >= bgs.BG_VOCAL_MIN_CED_MUSIC or r.get('sv_has_bgm'))
+        and not (speaker_map.get(r['segment_id']) or {}).get('all_muted', True)
+    ]
+    if not pre_cands:
+        return dict(candidates=[], fine_before={}, enrolled_sec={})
+
+    target_vids = sorted({r['video_id'] for r in pre_cands})
+    anchors: dict[str, np.ndarray] = {}
+    ref_dbs: dict[str, float] = {}
+    for vid in target_vids:
+        meta, waves = [], []
+        for r in rows:
+            if r['video_id'] != vid or r.get('route') not in (R0, R1, R2):
+                continue
+            if (speaker_map.get(r['segment_id']) or {}).get('all_muted', True):
+                continue
+            p = pool.clean_path(out, r)
+            if not p.is_file():
+                continue
+            mono = read_span(p, 0, r['end_sample'] - r['start_sample']).mean(axis=1)
+            for isl in detect_voiced_islands(mono, SR, thr_db=ANCHOR_THR_DB):
+                meta.append(dict(isl, segment_id=r['segment_id'], ced_speech=r['ced_speech']))
+                waves.append(_island_wave_16k(mono, SR, isl))
+        if waves:
+            anc, rdb = build_speaker_anchor(_embed_waves(campp_model, waves), meta)
+            if anc is not None:
+                anchors[vid], ref_dbs[vid] = anc, rdb
+
+    fine_before: dict[str, dict] = {}
+    for r in pre_cands:
+        vid, cid = r['video_id'], r['segment_id']
+        if vid not in anchors:
+            continue
+        mono = read_span(pool.clean_path(out, r), 0, r['end_sample'] - r['start_sample']).mean(axis=1)
+        fine_before[cid] = scan_fine_speaker_purity(mono, anchors[vid], ref_dbs[vid], campp_model)
+
+    selected = bgs.select_bg_vocal_sep_candidates(pre_cands, speaker_map, fine_before)
+    if not selected:
+        return dict(candidates=[], fine_before=fine_before, enrolled_sec={})
+
+    exclude_ids = {r['segment_id'] for r in selected}
+    enrolled_sec: dict[str, float] = {}
+    for vid in sorted({r['video_id'] for r in selected}):
+        dur = bgs.build_video_enrollment_wav(
+            vid, rows, speaker_map, exclude_ids, out, sep_dir / f'enroll_{vid}_16k.wav',
+        )
+        enrolled_sec[vid] = round(dur, 2)
+        np.savez(sep_dir / f'anchor_{vid}.npz', anchor=anchors[vid], ref_db=np.float32(ref_dbs[vid]))
+
+    final_cands = [r for r in selected if enrolled_sec.get(r['video_id'], 0.0) >= bgs.ENROLL_MIN_SEC]
+    return dict(candidates=final_cands, fine_before=fine_before, enrolled_sec=enrolled_sec)
+
+
+def verify_and_commit_bg_vocal_sep(sv_model, campp_model, payload: dict, out) -> dict:
+    """Verify USEF+SR48k candidates with SenseVoice+CAM++ anti-deletion guard; commit only strict improvements."""
+    import shutil
+    from src.eval.eval_nvasr import parse_text
+    from . import bg_vocal_sep as bgs, stage2_denoise_pool as pool
+
+    candidates = payload['candidates']
+    fine_before = payload['fine_before']
+    sep_dir = out / 'work' / 'bg_vocal_sep'
+    decisions: dict[str, dict] = {}
+    updated_speakers: dict[str, dict] = {}
+    anchors: dict[str, tuple[np.ndarray, float]] = {}
+
+    for row in candidates:
+        cid, vid = row['segment_id'], row['video_id']
+        cand_path = sep_dir / f'{cid}_cand.wav'
+        matched_ctx_path = sep_dir / f'{cid}_sr48_matched_ctx.wav'
+        asd_path = sep_dir / f'{cid}_asd.npz'
+        if not (cand_path.is_file() and matched_ctx_path.is_file() and asd_path.is_file()):
+            decisions[cid] = dict(accepted=False, reason='missing_candidate')
+            continue
+
+        if vid not in anchors:
+            with np.load(sep_dir / f'anchor_{vid}.npz', allow_pickle=False) as z:
+                anchors[vid] = (z['anchor'].astype(np.float32), float(z['ref_db'].item()))
+        anchor, ref_med_db = anchors[vid]
+        scan_thr_db = max(ISLAND_MIN_THR_DB, ref_med_db - 32.0)
+
+        length = row['end_sample'] - row['start_sample']
+        old_clean_path = pool.clean_path(out, row)
+        old_mono = read_span(old_clean_path, 0, length).mean(axis=1)
+        cand_mono = read_span(cand_path, 0, length, 1)[:, 0]
+
+        # Run the same Stage 2c island filter on cand_mono so residual isolated singing bursts are muted too.
+        isls = detect_voiced_islands(cand_mono, SR, thr_db=scan_thr_db)
+        embs = _embed_waves(campp_model, [_island_wave_16k(cand_mono, SR, isl) for isl in isls]) if isls else np.zeros((0, 192), dtype=np.float32)
+        sims = (embs @ anchor).tolist() if len(embs) else []
+        rejected, island_records = [], []
+        for isl, sim in zip(isls, sims, strict=True):
+            rej, reason = should_reject_island(isl['dur_sec'], sim, isl['peak_db'], isl['med_db'], ref_med_db)
+            rejected.append(rej)
+            island_records.append(dict(
+                start_sec=round(isl['start_sec'], 3), end_sec=round(isl['end_sec'], 3),
+                dur_sec=round(isl['dur_sec'], 3), peak_db=round(isl['peak_db'], 2),
+                med_db=round(isl['med_db'], 2), sim=round(float(sim), 4),
+                rejected=bool(rej), reason=reason,
+            ))
+        final_cand = mute_rejected_islands(cand_mono, SR, isls, rejected) if any(rejected) else cand_mono
+        fine_after = scan_fine_speaker_purity(final_cand, anchor, ref_med_db, campp_model)
+
+        # Anti-deletion SenseVoice check comparing pre-USEF clean vs post-USEF candidate.
+        old_16k = resample_audio(old_mono, SR, EVAL_16K_SR)
+        new_16k = resample_audio(final_cand, SR, EVAL_16K_SR)
+        pred_old, = sv_model.generate(input=old_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
+        pred_new, = sv_model.generate(input=new_16k, fs=EVAL_16K_SR, language='zh', use_itn=False, batch_size_s=0)
+        old_chars = len(normalize_asr_text(parse_text(cid, '', pred_old['text'])['sv_clean_text']))
+        new_chars = len(normalize_asr_text(parse_text(cid, '', pred_new['text'])['sv_clean_text']))
+
+        accepted, reason = bgs.should_accept_bg_vocal_sep(
+            fine_before[cid], fine_after, old_chars, new_chars, has_signal=bool(final_cand.any()),
+        )
+        decisions[cid] = dict(
+            accepted=bool(accepted),
+            reason=reason,
+            old_low_wins=fine_before[cid]['low_wins'],
+            new_low_wins=fine_after['low_wins'],
+            old_mean_sim=fine_before[cid]['mean_sim'],
+            new_mean_sim=fine_after['mean_sim'],
+            old_chars=int(old_chars),
+            new_chars=int(new_chars),
+        )
+        if not accepted:
+            continue
+
+        assert validate_waveform(final_cand, SR, length / SR) == 0., cid
+        t_write = monotonic()
+        sf.write(old_clean_path, final_cand, SR, subtype='PCM_16')
+        saved = read_span(old_clean_path, 0, length, 1)
+        assert sf.info(old_clean_path).frames == length and sf.info(old_clean_path).subtype == 'PCM_16' and saved.any(), old_clean_path
+        shutil.copyfile(matched_ctx_path, pool.ungated_path(out, row))
+        shutil.copyfile(asd_path, out / 'work' / 'refined_asd' / f'{cid}.npz')
+
+        kept_sims = [float(sim) for sim, rej in zip(sims, rejected, strict=True) if not rej]
+        muted_frames = sum(
+            isl['end_frame'] - isl['start_frame']
+            for isl, rej in zip(isls, rejected, strict=True) if rej
+        )
+        total_frames = max(1, math.ceil(len(final_cand) / FRAME))
+        updated_speakers[cid] = dict(
+            anchor_ref_db=round(ref_med_db, 2),
+            scan_thr_db=round(scan_thr_db, 2),
+            total_islands=len(isls),
+            muted_islands=int(sum(rejected)),
+            cohost_muted_islands=0,
+            sub_muted_spans=[],
+            muted_ratio=round(min(1.0, muted_frames / total_frames), 6),
+            pre_min_sim=round(min(sims), 4) if sims else None,
+            post_min_sim=round(min(kept_sims), 4) if kept_sims else None,
+            post_mean_sim=round(float(np.mean(kept_sims)), 4) if kept_sims else None,
+            post_min_margin=None,
+            all_muted=False,
+            write_start=t_write,
+            write_end=monotonic(),
+            islands=island_records,
+            omitted_target_islands=[],
+        )
+    return dict(decisions=decisions, updated_speakers=updated_speakers)

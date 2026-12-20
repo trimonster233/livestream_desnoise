@@ -29,6 +29,9 @@ GATE = dict(high_score=0.5, low_score=-0.25, min_seed_frames=DEFAULT_MIN_SEED_FR
 BACKTRACK_GATE = dict(GATE, backtrack_max_frames=30, backtrack_right_max_frames=25,
                       backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
                       backtrack_score_guard=-1.5, backtrack_margin_frames=2)
+BG_SINGING_BACKTRACK_GATE = dict(GATE, backtrack_max_frames=20, backtrack_right_max_frames=12,
+                                 backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
+                                 backtrack_score_guard=-0.8, backtrack_margin_frames=2)
 MULTI_FACE_SOLO_GATE = dict(GATE, backtrack_max_frames=15, backtrack_right_max_frames=10,
                             backtrack_floor_db=-50.0, backtrack_drop_db=18.0,
                             backtrack_score_guard=-0.5, backtrack_margin_frames=2)
@@ -248,9 +251,16 @@ def refine_visual_and_gate(net, rows, out, *, crops_dir=None, cache_root=None):
         seg_audio = ungated_ctx[row['start_sample'] - ctx_lo:row['end_sample'] - ctx_lo]
         length = row['end_sample'] - row['start_sample']
         assert seg_audio.dtype == np.float32 and len(seg_audio) == length and np.isfinite(seg_audio).all(), cid
+        has_bg_vocal_risk = (
+            cohost_sc is None
+            and row.get('route') in ('R1_STANDARD_SE', 'R2_HEAVY_BGM_FLOW')
+            and int(row.get('diarizen_est_speakers') or 0) >= 2
+            and float(row.get('ced_music') or 0.0) >= 0.25
+        )
         gate_cfg = (
             MULTI_FACE_OVERLAP_GATE if is_mf_overlap
-            else (MULTI_FACE_SOLO_GATE if cohost_sc is not None else BACKTRACK_GATE)
+            else (MULTI_FACE_SOLO_GATE if cohost_sc is not None
+                  else (BG_SINGING_BACKTRACK_GATE if has_bg_vocal_risk else BACKTRACK_GATE))
         )
         gated, info = apply_asd_soft_gate(seg_audio, SR, visible, gate_scores, cohost_scores=cohost_sc, **gate_cfg)
         assert validate_waveform(gated, SR, length / SR) == 0., (cid, gated.shape)

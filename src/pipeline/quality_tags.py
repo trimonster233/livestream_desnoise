@@ -26,6 +26,7 @@ INFO_FLAGS = (
     'multi_face_solo',
     'campp_partial_mute',
     'cohost_speaker_muted',
+    'bg_vocal_separated',
     'live_singing_vocal',
     'truncation_auto_repaired',
 )
@@ -53,6 +54,7 @@ TAG_META_ZH = {
     'multi_face_solo': ('多人房单讲直通', 'pass'),
     'campp_partial_mute': ('已自动切除背景原唱', 'pass'),
     'cohost_speaker_muted': ('已自动切除连麦人声', 'pass'),
+    'bg_vocal_separated': ('已做背景原唱分离', 'pass'),
     'live_singing_vocal': ('主播清唱提取', 'pass'),
     'truncation_auto_repaired': ('已自动补全切字', 'pass'),
 }

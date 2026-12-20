@@ -26,7 +26,7 @@ from src.pipeline.segmenter import (
     split_timeline_from_asd,
     split_timeline_from_multiface_asd,
 )
-from src.pipeline import run_all5 as run, stage2_denoise_pool as pool
+from src.pipeline import bg_vocal_sep as bgsep, run_all5 as run, stage2_denoise_pool as pool
 from src.pipeline.speaker_verify import (
     build_speaker_anchor,
     classify_segment_quality,
@@ -692,6 +692,55 @@ def test_low_speaker_sim_alert_exempts_brief_normal_interjections_only():
         "islands": [{"dur_sec": 0.32, "sim": 0.28, "rejected": False}],
     }))
     assert "low_speaker_sim" in al_only_short
+
+
+def test_bg_vocal_sep_selection_rms_match_and_anti_deletion_guard():
+    rows = [
+        dict(segment_id="s5_0027", route=R2, room_face_count=1, diarizen_est_speakers=2, ced_music=0.39, sv_has_bgm=True),
+        dict(segment_id="s5_clean_r2", route=R2, room_face_count=1, diarizen_est_speakers=2, ced_music=0.40, sv_has_bgm=True),
+        dict(segment_id="s5_r1", route=R1, room_face_count=1, diarizen_est_speakers=2, ced_music=0.35, sv_has_bgm=True),
+        dict(segment_id="s1_mf", route=R2, room_face_count=3, diarizen_est_speakers=2, ced_music=0.40, sv_has_bgm=True),
+        dict(segment_id="s5_1spk", route=R2, room_face_count=1, diarizen_est_speakers=1, ced_music=0.42, sv_has_bgm=True),
+    ]
+    spk = {r["segment_id"]: dict(all_muted=False) for r in rows}
+    fine = {
+        "s5_0027": dict(win_n=84, low_wins=21, low_ratio=0.25, mean_sim=0.47),
+        "s5_clean_r2": dict(win_n=30, low_wins=2, low_ratio=0.07, mean_sim=0.55),
+        "s5_r1": dict(win_n=40, low_wins=15, low_ratio=0.38, mean_sim=0.40),
+        "s1_mf": dict(win_n=40, low_wins=15, low_ratio=0.38, mean_sim=0.40),
+        "s5_1spk": dict(win_n=40, low_wins=15, low_ratio=0.38, mean_sim=0.40),
+    }
+    picked = bgsep.select_bg_vocal_sep_candidates(rows, spk, fine)
+    assert [r["segment_id"] for r in picked] == ["s5_0027"]
+
+    # RMS matching eliminates +8.5 dB USEF volume jump cleanly
+    n_frames = 50
+    t = np.arange(n_frames * FRAME, dtype=np.float32) / SR
+    ref = (0.04 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
+    louder = (0.11 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
+    active = np.ones(n_frames, dtype=np.bool_)
+    matched, scale = bgsep.match_active_rms(ref, louder, active)
+    assert 0.30 < scale < 0.42
+    assert abs(float(np.sqrt(np.mean(matched**2))) - float(np.sqrt(np.mean(ref**2)))) < 1e-3
+
+    # Anti-deletion + purity acceptance guard
+    old_st = dict(low_wins=21, mean_sim=0.47)
+    good_st = dict(low_wins=5, mean_sim=0.53)
+    assert bgsep.should_accept_bg_vocal_sep(old_st, good_st, 61, 61, has_signal=True) == (True, "accepted")
+    # Rejects if target words were deleted (>15% char loss)
+    acc, reason = bgsep.should_accept_bg_vocal_sep(old_st, good_st, 61, 45, has_signal=True)
+    assert not acc and reason.startswith("asr_char_drop")
+    # Rejects if purity did not improve
+    assert bgsep.should_accept_bg_vocal_sep(old_st, dict(low_wins=21, mean_sim=0.53), 61, 61, has_signal=True)[0] is False
+    # Rejects if mean_sim degraded noticeably
+    assert bgsep.should_accept_bg_vocal_sep(old_st, dict(low_wins=10, mean_sim=0.42), 61, 61, has_signal=True)[0] is False
+    # Rejects empty audio
+    assert bgsep.should_accept_bg_vocal_sep(old_st, good_st, 61, 61, has_signal=False) == (False, "empty_output")
+
+    # Quality tag maps cleanly to pass/clean
+    verdict = classify_segment_quality(dict(route=R2, keep_for_training=True, flags=["bg_vocal_separated"]))
+    assert verdict["training_tier"] == "clean" and "已做背景原唱分离" in verdict["info_notes_zh"]
+
 
 
 
