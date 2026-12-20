@@ -12,10 +12,12 @@ def load_tfgridnet(meta):
     from espnet2.enh.decoder.stft_decoder import STFTDecoder
     from espnet2.enh.encoder.stft_encoder import STFTEncoder
     from espnet2.enh.separator.tfgridnetv3_separator import TFGridNetV3
+    from src.denoise.contract import is_zw_ppu
 
-    torch.backends.cudnn.enabled = False
-    meta.update(lstm_backend='native PyTorch on PPU',
-                backend_reason='ZW-M890P fused LSTM smoke: SIGSEGV (exit 139) at tfgridnetv3_separator.py:284 -> torch/nn/modules/rnn.py:1169')
+    if is_zw_ppu():
+        torch.backends.cudnn.enabled = False
+    meta.update(lstm_backend='native PyTorch on PPU' if is_zw_ppu() else 'cuDNN',
+                backend_reason='ZW-M890P fused LSTM smoke: SIGSEGV (exit 139) at tfgridnetv3_separator.py:284 -> torch/nn/modules/rnn.py:1169' if is_zw_ppu() else 'default')
     config = yaml.safe_load((WEIGHTS / 'config.yaml').read_text())
     assert config['separator'] == 'tfgridnetv3' and config['model_conf']['normalize_variance_per_ch']
     assert config['encoder'] == config['decoder'] == 'stft' and config['num_spk'] == 1

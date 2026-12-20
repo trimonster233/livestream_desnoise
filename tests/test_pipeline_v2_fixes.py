@@ -742,5 +742,40 @@ def test_bg_vocal_sep_selection_rms_match_and_anti_deletion_guard():
     assert verdict["training_tier"] == "clean" and "已做背景原唱分离" in verdict["info_notes_zh"]
 
 
+def test_single_gpu_allocation_and_sequential_wave_timing():
+    from src.pipeline import run_all5, stage2_denoise_pool as pool
+
+    rows = [
+        dict(segment_id="a1", route=R1, duration_sec=10.0, start_sample=0, end_sample=10 * SR, total_samples=43 * SR),
+        dict(segment_id="a2", route=R2, duration_sec=20.0, start_sample=10 * SR, end_sample=30 * SR, total_samples=43 * SR),
+        dict(segment_id="a3", route=R3, duration_sec=5.0, start_sample=30 * SR, end_sample=35 * SR, total_samples=43 * SR),
+        dict(segment_id="a4", route=R4, duration_sec=8.0, start_sample=35 * SR, end_sample=43 * SR, total_samples=43 * SR),
+    ]
+    _, cards1 = pool.allocation(rows, gpus=(0,))
+    assert cards1 == {R1: [0], R2: [0], R3: [0], R4: [0]}
+    jobs1 = pool.worker_groups(rows, cards1, max_workers_per_gpu=1)
+    assert [j[0] for j in jobs1] == [R1, R2, R3, R4]
+    assert all(j[1] == 0 for j in jobs1)
+
+    # Sequential multi-wave timing on 1 GPU must not mix inter-wave compute into cold or cold into active
+    phase_v = [dict(kind="visual", gpu=0, launch=100.0, ready=102.0, start=102.0, end=112.0, result=[])]
+    phase_a = [
+        dict(kind="ced", gpu=0, launch=112.0, ready=115.0, start=115.0, end=120.0, result=[]),
+        dict(kind="sense", gpu=0, launch=112.0, ready=116.0, start=116.0, end=122.0, result=[]),
+        dict(kind="diarizen", gpu=0, launch=112.0, ready=114.0, start=114.0, end=119.0, result=[]),
+    ]
+    phase_b = [
+        dict(kind=R1, gpu=0, launch=122.0, ready=125.0, start=125.0, end=135.0, result=[]),
+        dict(kind=R2, gpu=0, launch=135.0, ready=140.0, start=140.0, end=160.0, result=[]),
+    ]
+    times = dict(segment=0.5, route=0.1)
+    run_all5.timing(phase_a, phase_b, times, phase_v=phase_v)
+    assert abs(times["stage2_cold"] - 8.0) < 1e-6   # 3.0 + 5.0 (not 40 - 22 = 18!)
+    assert abs(times["stage2_active"] - 30.0) < 1e-6  # 10.0 + 20.0 (not 60 - 25 = 35!)
+    assert abs(times["stage2_compute"] - 30.0) < 1e-6
+    assert abs(times[R1] - 10.0) < 1e-6 and abs(times[R2] - 20.0) < 1e-6
+
+
+
 
 

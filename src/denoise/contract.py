@@ -21,6 +21,13 @@ EVAL_16K_SR = 16000
 MAX_DURATION_DIFF_MS = 50.0
 
 
+def is_zw_ppu(device: int = 0) -> bool:
+    """Return True only when running on ZW-M890P (which requires cuDNN LSTM workarounds)."""
+    import torch
+
+    return torch.cuda.is_available() and "ZW-M890P" in torch.cuda.get_device_name(device)
+
+
 def get_git_commit(cwd: Path | str | None = None) -> str:
     try:
         out = subprocess.check_output(

@@ -1,6 +1,7 @@
 """Resident visual and audio scanners. Model imports stay inside their isolated environments."""
 import json
 import math
+import os
 import subprocess
 import sys
 
@@ -143,6 +144,7 @@ def decode_crops(task, detector):
         cmd.extend(['-vf', 'crop=' + ':'.join(map(str, pane))])
     cmd.extend(['-threads', '1', '-pix_fmt', 'bgr24', '-f', 'rawvideo', '-'])
     gray, boxes, counts, batch = [], [], [], []
+    face_batch = int(os.environ.get('ALL5_FACE_BATCH', FACE_BATCH))
     indices = np.arange(0, last - first, STRIDE)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as process:
         for i in range(last - first):
@@ -153,7 +155,7 @@ def decode_crops(task, detector):
             gray.append(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
             if i % STRIDE == 0:
                 batch.append(image)
-                if len(batch) == FACE_BATCH or i == indices[-1]:
+                if len(batch) == face_batch or i == indices[-1]:
                     for box, count in detect(batch, detector, task, first + len(boxes) * STRIDE):
                         boxes.append(box)
                         counts.append(count)

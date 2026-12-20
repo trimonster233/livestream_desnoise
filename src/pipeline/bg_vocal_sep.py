@@ -229,6 +229,8 @@ def run_usef_worker(rows: list[dict], out: Path) -> list[dict]:
     model.eval().cuda()
 
     ref_cache: dict[str, torch.Tensor] = {}
+    from src.denoise.contract import is_zw_ppu
+    cudnn_ok = not is_zw_ppu()
     results = []
     with torch.inference_mode():
         for row in rows:
@@ -250,7 +252,7 @@ def run_usef_worker(rows: list[dict], out: Path) -> list[dict]:
 
             def enhance(chunk):
                 mix = torch.from_numpy((chunk / peak)[None]).cuda()
-                with torch.backends.cudnn.flags(enabled=False):
+                with torch.backends.cudnn.flags(enabled=cudnn_ok):
                     y = model(mix, ref)
                 assert y.shape == mix.shape, (cid, y.shape, mix.shape)
                 return (y[0].cpu().numpy() * peak).astype(np.float32)

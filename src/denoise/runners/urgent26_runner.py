@@ -130,14 +130,17 @@ def load_urgent(meta):
     repo = CODE / 'urgent2026_challenge_track1'
     sys.path.insert(0, str(repo))
     from baseline_code.config import Config
+    from src.denoise.contract import is_zw_ppu
 
-    torch.backends.cudnn.enabled = False
+    if is_zw_ppu():
+        torch.backends.cudnn.enabled = False
     model_id = meta['model_id']
     path = WEIGHTS / next(iter(MODELS[model_id][1]))
     with torch.serialization.safe_globals([Config]):
         checkpoint = torch.load(path, weights_only=True, map_location='cpu')
     config = checkpoint['hyper_parameters']['cfg']
-    meta.update(code_revision=get_git_commit(repo), lstm_backend='native PyTorch',
+    meta.update(code_revision=get_git_commit(repo),
+                lstm_backend='native PyTorch' if is_zw_ppu() else 'cuDNN',
                 gain_policy='no peak normalization')
     if model_id == FLOW:
         from baseline_code.flow_model import FlowSEModel

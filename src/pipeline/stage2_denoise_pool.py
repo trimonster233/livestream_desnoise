@@ -39,6 +39,10 @@ def allocation(rows, *, gpus=phase1.GPUS):
                for key, speed in SPEED.items()}
     cards = {key: [] for key in SPEED}
     active = [key for key in SPEED if seconds[key]]
+    if len(gpus) < len(active):
+        for key in active:
+            cards[key] = list(gpus)
+        return seconds, cards
     free = list(gpus)
     max_r3 = max(1, len(gpus) // 4)
     for key in active:

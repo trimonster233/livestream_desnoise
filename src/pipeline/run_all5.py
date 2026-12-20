@@ -177,8 +177,10 @@ def worker(path):
     validate_gpu(gpu, allowed=job.get('gpus', GPUS))
     import torch
 
-    assert torch.cuda.device_count() == 1 and 'ZW-M890P' in torch.cuda.get_device_name(0), gpu
-    torch.backends.cudnn.enabled = kind in ('visual', 'diarizen', 'refine_asd')
+    from src.denoise.contract import is_zw_ppu
+
+    assert torch.cuda.is_available() and torch.cuda.device_count() == 1, gpu
+    torch.backends.cudnn.enabled = (not is_zw_ppu()) or (kind in ('visual', 'diarizen', 'refine_asd'))
     torch.set_num_threads(2)
     random.seed(SEED)
     np.random.seed(SEED)
@@ -662,8 +664,8 @@ def summarize_alerts(audit):
 
 def timing(phase_a, phase_b, times, phase_refine=(), verify_rec=None, phase_v=None):
     def _cold(phase):
-        gpu = [r for r in phase if r['gpu'] is not None]
-        return max(r['ready'] for r in gpu) - min(r['launch'] for r in gpu) if gpu else 0.
+        gpu = [(r['launch'], r['ready']) for r in phase if r['gpu'] is not None]
+        return union_seconds(gpu) if gpu else 0.
 
     if phase_v is not None:
         times['visual'] = span(phase_v, 'visual')
@@ -675,7 +677,7 @@ def timing(phase_a, phase_b, times, phase_refine=(), verify_rec=None, phase_v=No
         times['visual'] = span(phase_a, 'visual')
         times['audio'] = span(phase_a, 'ced', 'diarizen', 'sense')
         times['scan_cold'] = _cold(phase_a)
-    times['stage2_active'] = span(phase_b)
+    times['stage2_active'] = union_seconds([(r['start'], r['end']) for r in phase_b]) if phase_b else 0.
     times['refine_active'] = span(phase_refine) if phase_refine else 0.
     times['verify_speaker'] = (verify_rec['end'] - verify_rec['start']) if verify_rec else 0.
     for key in ('ced', 'diarizen', 'sense', *KEEP):
@@ -820,7 +822,7 @@ def markdown(report):
 
 def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
     videos = tuple(videos)
-    out.mkdir(exist_ok=False)
+    out.mkdir(parents=True, exist_ok=False)
     work = out / 'work'
     work.mkdir()
     times = {}
@@ -905,7 +907,21 @@ def run(out, gpus=GPUS, videos=VIDEOS, *, low_vram=False):
         r0_rows = [r for r in kept if r['route'] == R0]
         print(Counter(r['route'] for r in routed), weights, cards, flush=True)
         if jobs or r0_rows:
-            phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, r0_rows, gpus=gpus)
+            active_kinds = list(dict.fromkeys(job[0] for job in jobs))
+            if len(gpus) >= len(active_kinds):
+                phase_b, _, times['stage2_wall'] = run_phase(stack, out, jobs, r0_rows, gpus=gpus)
+            else:
+                phase_b, stage2_wall = [], 0.
+                for wave_idx, route_kind in enumerate(active_kinds):
+                    wave_jobs = [job for job in jobs if job[0] == route_kind]
+                    wave_r0 = r0_rows if wave_idx == 0 else None
+                    recs, _, wall = run_phase(stack, out, wave_jobs, wave_r0, gpus=gpus)
+                    phase_b.extend(recs)
+                    stage2_wall += wall
+                if not active_kinds and r0_rows:
+                    recs, _, stage2_wall = run_phase(stack, out, [], r0_rows, gpus=gpus)
+                    phase_b.extend(recs)
+                times['stage2_wall'] = stage2_wall
             completed_s2 = [entry for record in phase_b for entry in record['result']]
             assert sorted(r['segment_id'] for r in kept) == sorted(r['segment_id'] for r in completed_s2)
         else:
@@ -1130,6 +1146,7 @@ if __name__ == '__main__':
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--run-name', type=identifier, default='all5')
+        parser.add_argument('--output-root', type=Path, default=phase1.OUT, help='Output root directory (default: outputs/pipeline or $DENOISE_OUT_DIR)')
         parser.add_argument('--gpus', default=MASK, help='Comma-separated physical GPUs, e.g. 0,1,2,3 or 0,1,2,3,4,5,6,7')
         parser.add_argument('--videos', default=','.join(VIDEOS), help='Comma-separated video IDs, e.g. s5_sing')
         parser.add_argument('--low-vram', action='store_true', help='1 worker/GPU and batch=4 (<=5 GB/GPU) for shared GPU servers')
@@ -1139,4 +1156,4 @@ if __name__ == '__main__':
         expected_mask = ','.join(map(str, gpus))
         if os.environ.setdefault('CUDA_VISIBLE_DEVICES', expected_mask) != expected_mask:
             raise RuntimeError(f'Expected CUDA_VISIBLE_DEVICES={expected_mask}')
-        run(phase1.OUT / args.run_name, gpus=gpus, videos=videos, low_vram=args.low_vram)
+        run(args.output_root / args.run_name, gpus=gpus, videos=videos, low_vram=args.low_vram)

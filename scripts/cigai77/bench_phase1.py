@@ -21,11 +21,16 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-OUT = ROOT / 'outputs/pipeline'
+OUT = Path(os.environ['DENOISE_OUT_DIR']) if os.environ.get('DENOISE_OUT_DIR') else ROOT / 'outputs/pipeline'
 LIVE = ROOT / 'data/audio/live_48k_stereo.wav'
 V2 = ROOT / 'data/bench_v2'
 CACHE = ROOT / 'outputs/eval/bench_v2/_light_asd_cache'
-NONVERBAL = Path('/mnt/storage/ysl/project/audiobook/audiobook-dataset/.venv-nonverbal')
+_DEFAULT_NONVERBAL = Path('/mnt/storage/ysl/project/audiobook/audiobook-dataset/.venv-nonverbal')
+NONVERBAL = (
+    Path(os.environ['DENOISE_NONVERBAL_VENV'])
+    if os.environ.get('DENOISE_NONVERBAL_VENV')
+    else (_DEFAULT_NONVERBAL if _DEFAULT_NONVERBAL.is_dir() else ROOT / '.venv-nonverbal')
+)
 ENVS = {'tfgridnet': ROOT / '.venv-se', 'flow': ROOT / '.venv-r2-audio',
         'euler': ROOT / '.venv-r2-audio', 'quality': ROOT / '.venv-eval-extra',
         'visual': ROOT / '.venv-r2-av', 'ced': ROOT / '.venv-eval-extra',
@@ -178,8 +183,10 @@ def worker(job):
     rank = job['rank']
     import torch
 
-    assert torch.cuda.device_count() == 1 and 'ZW-M890P' in torch.cuda.get_device_name(0), gpu
-    torch.backends.cudnn.enabled = job['kind'] in ('visual', 'diarizen', 'campplus')
+    from src.denoise.contract import is_zw_ppu
+
+    assert torch.cuda.is_available() and torch.cuda.device_count() == 1, gpu
+    torch.backends.cudnn.enabled = (not is_zw_ppu()) or (job['kind'] in ('visual', 'diarizen', 'campplus'))
     torch.set_num_threads(2)
     torch.manual_seed(SEED)
     random.seed(SEED)
@@ -565,7 +572,10 @@ def video_crops(path, count, detector, stride, batch):
 def visual_scores(network, raw, crops, *, overlap=False):
     import python_speech_features
     import torch
+    from src.denoise.contract import is_zw_ppu
     from src.eval import eval_video_asd as asd
+
+    cudnn_rnn_enabled = not is_zw_ppu()
 
     original = asd.resample_audio(raw, SR, asd.EVAL_16K_SR)
     missing = len(crops) * asd.FRAME_SAMPLES - len(original)
@@ -581,7 +591,7 @@ def visual_scores(network, raw, crops, *, overlap=False):
         audio = model.forward_audio_frontend(sound[None, start * asd.MFCC_PER_FRAME:end * asd.MFCC_PER_FRAME])
         face = model.forward_visual_frontend(visual[None, start:end])
         assert face.shape == audio.shape, (start, face.shape, audio.shape)
-        with torch.backends.cudnn.flags(enabled=False):
+        with torch.backends.cudnn.flags(enabled=cudnn_rnn_enabled):
             joint = model.forward_audio_visual_backend(audio, face)
         score = network['lossAV'](joint)
         assert score.shape == (end - start,), (start, end, score.shape)
@@ -866,8 +876,9 @@ def metadata(run, stage, gpus):
     if stage in ('all', 'stage0', 'flow'):
         files.append(ENVS['quality'] / 'models/mispeech/ced-base/model.safetensors')
     if stage in ('all', 'stage0'):
+        from src.eval.audio_metrics import MODELS
         files.extend([ROOT / 'weights/r2_av/sfd_face.pth', ROOT / 'weights/r2_av/light_asd.model',
-                      Path('/mnt/storage/ysl/models/SenseVoiceSmall/model.pt')])
+                      MODELS / 'SenseVoiceSmall/model.pt'])
         files.extend(V2 / 'video' / f"{row['segment_id']}.mp4" for row in manifest('bench_v2'))
     if stage in ('all', 'osd'):
         for name in ('diarizen_s80/pytorch_model.bin', 'diarizen_s80/config.toml',

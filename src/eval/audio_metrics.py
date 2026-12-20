@@ -15,8 +15,21 @@ from src.denoise.contract import CANONICAL_SR, EVAL_16K_SR
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUTS = ROOT / 'outputs'
-MODELS = Path('/mnt/storage/ysl/models')
-EXTRA = ROOT / '.venv-eval-extra'
+_DEFAULT_MODELS = Path('/mnt/storage/ysl/models')
+MODELS = (
+    Path(os.environ['DENOISE_MODELS_DIR'])
+    if os.environ.get('DENOISE_MODELS_DIR')
+    else (_DEFAULT_MODELS if _DEFAULT_MODELS.is_dir() else ROOT / 'models')
+)
+EXTRA = (
+    Path(os.environ['DENOISE_EVAL_EXTRA_DIR'])
+    if os.environ.get('DENOISE_EVAL_EXTRA_DIR')
+    else (
+        ROOT / '.venv-eval-extra'
+        if (ROOT / '.venv-eval-extra' / 'models').is_dir()
+        else (ROOT if (ROOT / 'models').is_dir() else ROOT / '.venv-eval-extra')
+    )
+)
 BUCKETS = ('B1_speech_bgm', 'B2_paralinguistic_bgm', 'B3_pure_bgm',
            'B4_clean_speech', 'B5_singing_bgm')
 MIN_SEC, MAX_SEC = 5, 18

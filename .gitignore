@@ -2,6 +2,9 @@
 data/live.flv
 data/audio/
 outputs/
+weights
+third_party
+models
 *.wav
 *.flac
 *.mp3
@@ -17,7 +20,7 @@ outputs/
 # Python / venvs
 __pycache__/
 *.pyc
-.venv*/
+.venv*
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
